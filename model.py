@@ -141,7 +141,7 @@ def read_data(source):
     molds, machines = [], []
     mold_product, mold_machine, mold_pair_compat = {}, {}, {}
     mold_master, machine_master, cure_time = {}, {}, {}
-    init_mold, seq_setup, maintenance_list = {}, {}, {}
+    init_mold, seq_setup, maintenance_list = {}, {}, []
 
     idx = mold_start
     while idx < len(rows):
