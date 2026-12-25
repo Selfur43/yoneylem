@@ -25,6 +25,7 @@ def _build_excel_bytes(plan: dict, sched: dict | None, feedback: list) -> bytes:
         sheets = {
             "Plan": pd.DataFrame(plan.get("rows", [])),
             "Malzeme": pd.DataFrame(plan.get("material", [])),
+            "Malzeme_Acigi": pd.DataFrame(plan.get("material_shortage", [])),
             "Kapasite": pd.DataFrame(plan.get("capacity", [])),
             "Gecikme_Yas": pd.DataFrame(plan.get("backlog_cohorts", [])),
             "Cizelge": pd.DataFrame(sched.get("rows", []) if sched else []),
@@ -82,6 +83,11 @@ if up is not None:
 
             with tabs[0]:
                 st.write("Durum:", plan.get("status", "Bilinmiyor"))
+                if plan.get("relaxed_material"):
+                    st.warning("Girdi dosyasındaki malzeme açığı (örn. MAT-02) nedeniyle açık değişkeni devreye alındı.")
+                if plan.get("relaxed_terminal"):
+                    st.warning("Terminal/emniyet stok kısıtları fizibilite için gevşetildi.")
+
                 plan_rows = plan.get("rows") or []
                 if plan_rows:
                     df_plan = pd.DataFrame(plan_rows)
@@ -105,6 +111,9 @@ if up is not None:
                     with col_a:
                         st.subheader("Malzeme stokları (S_ct)")
                         st.dataframe(pd.DataFrame(plan.get("material", [])), width="stretch")
+                        if plan.get("material_shortage"):
+                            st.subheader("Malzeme açıkları")
+                            st.dataframe(pd.DataFrame(plan["material_shortage"]), width="stretch")
                     with col_b:
                         st.subheader("Kaynak kapasitesi")
                         st.dataframe(pd.DataFrame(plan.get("capacity", [])), width="stretch")
