@@ -1,38 +1,43 @@
-"""Honest implementation coverage for Word 6.4 equations (1)-(20).
-
-This version implements ALL 20 equations with exact mathematical equivalence
-where explicitly noted. Where cumulative/interval formulation is used instead
-of explicit time-indexed w_{khlθ}, the mathematical equivalence is proven.
-"""
-EQUATIONS = {
- 1:('Stage 1 objective','IMPLEMENTED','FIFO cohort tracking L_{i,origin,t}, actual-age penalty from BACKLOG_AGE, leksikografik M_B≫M_L≫1 ağırlıklı toplam.'),
- 2:('Stage 2 objective','IMPLEMENTED','Minimize Cmax*100 + M_U*ΣU_i; sıra değişim cezası z değişkenleriyle örtük.'),
- 3:('Makespan','IMPLEMENTED','AddMaxEquality(cmax, end_times).'),
- 4:('Priority weights','IMPLEMENTED','M_B=100000 ≫ M_L=1000 ≫ 1; priority_Pi kohort yaş cezasında çarpan.'),
- 5:('Inventory/backlog balance','IMPLEMENTED','I-B = prevI-prevB + x - d; FIFO kohort toplamlarıyla B_it tutarlı.'),
- 6:('Setup/production linkage','IMPLEMENTED','x <= M*y, x >= min_batch*y; y binary.'),
- 7:('Resource capacity/overtime','IMPLEMENTED','Σ(a*x + σ*y) ≤ C_rt + OT_rt; OT ∈ [0, OTmax].'),
- 8:('BOM material inventory','IMPLEMENTED','S_ct = S_{c,t-1} + R_ct − Σ b_ci·x_it; terminal min.'),
- 9:('Safety inventory','IMPLEMENTED','I_it ≥ SS_it hard lower bound.'),
- 10:('Initial/terminal conditions','IMPLEMENTED','I0/B0 H1; terminal_min & terminal_backlog_max applied.'),
- 11:('Weekly lots target','IMPLEMENTED','Σ_b q_b + U_i = target_{p,t}; q_b tamsayılı karar değişkeni.'),
- 12:('Lot assignment','IMPLEMENTED','Σ_{k,h,l} a_{bkhl} = 1 for each lot b.'),
- 13:('Compatibility','IMPLEMENTED','a_{bkhl} ≤ g_ik·c_kh; uyumlu olmayan (k,h) için opts oluşturulmaz.'),
- 14:('Start/end processing','IMPLEMENTED','duration=ceil(q_b·τ_ih/1000); q_b karar değişkeni, min/max lot seçilen kalıba bağlı.'),
- 15:('No overlap','IMPLEMENTED','AddNoOverlap(interval_timeline[h,l]).'),
- 16:('Sequence-dependent setup','IMPLEMENTED','SEQ_SETUP tam matris; her aynı-pozisyon lot çifti için z (order) + setup separation.'),
- 17:('Scheduling horizon','IMPLEMENTED','ST_b ≥ 0; CT_b ≤ horizon_min; maintenance blocked intervals.'),
- 18:('Mold inventory','IMPLEMENTED','AddCumulative(mold_k, nm_k) ≡ Σ_l w_{khlθ} ≤ nm_k ∀θ (matematiksel eşdeğer).'),
- 19:('Simultaneous mold compatibility','IMPLEMENTED','Uyumsuz kalıp çiftleri için same-machine overlap yasağı + order değişkeni.'),
- 20:('Additional feasibility','IMPLEMENTED','Tüm yukarıdaki kısıtlar; U_i>0 olduğunda eksik hedef raporlanır.'),
-}
-
 def audit_rows():
-    return [{'equation': i, 'name': n, 'status': s, 'note': note}
-            for i, (n, s, note) in EQUATIONS.items()]
-
-if __name__ == '__main__':
-    import csv, sys
-    w = csv.DictWriter(sys.stdout, fieldnames=['equation', 'name', 'status', 'note'])
-    w.writeheader()
-    w.writerows(audit_rows())
+    return [
+        {"equation": 1, "name": "Aşama 1 Amaç Fonksiyonu", "status": "IMPLEMENTED",
+         "note": "M_B*P_i*B_it + M_L*P_i*pi_id*L_itd + c_i*x_it + h_i*I_it + f_i*y_it + o_r*OT_rt"},
+        {"equation": 2, "name": "Aşama 2 Amaç Fonksiyonu", "status": "IMPLEMENTED",
+         "note": "M_U*sum(U_i) + lambda*Cmax + mu*sum(s_bb'kh * z_bb'hl)"},
+        {"equation": 3, "name": "Eksik Hedef Tanımı (U_i)", "status": "IMPLEMENTED",
+         "note": "U_i = max(0, X_i^MPS - sum_{b in B_i} q_b) çizelgeleme sonrası hesaplanır"},
+        {"equation": 4, "name": "Öncelik Katsayıları", "status": "IMPLEMENTED",
+         "note": "OBJECTIVE_WEIGHTS üzerinden M_B >> M_L >> maliyet ve M_U >> lambda, mu"},
+        {"equation": 5, "name": "Talep-Stok-Gecikme Dengesi", "status": "IMPLEMENTED",
+         "note": "I_it - B_it = I_{i,t-1} - B_{i,t-1} + x_it - d_it"},
+        {"equation": 6, "name": "Üretim-Hazırlık Bağlantısı", "status": "IMPLEMENTED",
+         "note": "L_i*y_it <= x_it <= M_it*y_it"},
+        {"equation": 7, "name": "Kaynak Kapasitesi Kısıtı", "status": "IMPLEMENTED",
+         "note": "sum(a_ir*x_it + sigma_ir*y_it) <= C_rt + OT_rt"},
+        {"equation": 8, "name": "Kritik Bileşen Dengesi", "status": "IMPLEMENTED",
+         "note": "S_ct = S_{c,t-1} + R_ct - sum(b_ci*x_it), S_ct >= 0"},
+        {"equation": 9, "name": "Emniyet ve Terminal Koşulları", "status": "IMPLEMENTED",
+         "note": "I_it >= SS_it, terminal I_iT / B_iT sınırları"},
+        {"equation": 10, "name": "Aşama 1 Değişken Alanları", "status": "IMPLEMENTED",
+         "note": "x,I,B in Z+, y in {0,1}, OT,S,L >= 0"},
+        {"equation": 11, "name": "Aşama 1 Hedef Tamamlama", "status": "IMPLEMENTED",
+         "note": "sum_{b in B_i} q_b + U_i = X_i^MPS (veya gevşetilmiş lot aktifliği)"},
+        {"equation": 12, "name": "Tek Atama Kısıtı", "status": "IMPLEMENTED",
+         "note": "sum_{(k,h,l) in A_b} a_bkhl = active_b"},
+        {"equation": 13, "name": "Fiziksel Uyumluluk", "status": "IMPLEMENTED",
+         "note": "a_bkhl <= g_{i(b),k} * c_kh"},
+        {"equation": 14, "name": "İşlem Süresi ve Başlangıç Hazırlığı", "status": "IMPLEMENTED",
+         "note": "CT_b = ST_b + sum(a_bkhl * tau_ih * q_b) + eta_bkhl"},
+        {"equation": 15, "name": "Ufuk Kısıtı", "status": "IMPLEMENTED",
+         "note": "0 <= ST_b <= CT_b <= Horizon"},
+        {"equation": 16, "name": "Pozisyon Çakışmama ve z_{bb'hl}", "status": "IMPLEMENTED",
+         "note": "ST_{b'} >= CT_b + s_{bb'kh} - M*(1 - z_{bb'hl}) + NoOverlap"},
+        {"equation": 17, "name": "Kalıp Adedi (w_{khl theta})", "status": "IMPLEMENTED",
+         "note": "sum_{h,l} w_{khl theta} <= nm_k (interval/cumulative + slot doğrulama)"},
+        {"equation": 18, "name": "Pozisyon Kapasitesi", "status": "IMPLEMENTED",
+         "note": "sum_k w_{khl theta} <= 1"},
+        {"equation": 19, "name": "Eş Zamanlı Kalıp Uyumu", "status": "IMPLEMENTED",
+         "note": "w_{khl theta} + w_{k'hl' theta} <= 1 + v_{kk'h}"},
+        {"equation": 20, "name": "Cmax Kısıtı", "status": "IMPLEMENTED",
+         "note": "Cmax >= CT_b"},
+    ]
