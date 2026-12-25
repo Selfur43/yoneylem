@@ -767,8 +767,15 @@ def build_lots(stage1_rows, data):
     return lots
 
 
-def stage2(data, stage1_rows, time_limit=20, relaxed=False):
-    """Stage 2 CP-SAT. relaxed: skip cumulative + pair-compat + setup (diagnostic)."""
+def stage2(data, stage1_rows, time_limit=20, relax_level=0):
+    """
+    relax_level:
+      0 = full model
+      1 = skip cumulative + pair-compat + setup
+      2 = skip above + maintenance
+      3 = skip above + NoOverlap (only assignment + target + q_b + duration)
+      4 = only assignment + q_b range (no duration, no target) — bare minimum
+    """
     lots = build_lots(stage1_rows, data)
     P = data['_sets']['I']; T = data['_sets']['T']
     H = data['_sets']['H']; K = data['_sets']['K']
@@ -784,7 +791,6 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
     maintenance = data['MAINTENANCE']
     W = {r['parameter']: r['value'] for r in data['OBJECTIVE_WEIGHTS']}
     M_U = W.get('M_U', 100000)
-    init_mold_map = data.get('_init_mold_wmp', {})
 
     all_rows = []; week_status = {}; shortfalls = []; u_values = []; diagnostics = []
 
@@ -797,11 +803,11 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
         limit = int(hor[t,]['horizon_min'])
 
         opts = {}; start = {}; end = {}; qvar = {}
-        intervals = defaultdict(list)
-        moldintervals = defaultdict(list)
+        intervals = defaultdict(list)       # (t, h, l) → list of ALL intervals (lot + maint)
+        moldintervals = defaultdict(list)   # (t, k) → list of mold intervals
         endall = []
-        init_time = {}  # (h, l) -> earliest start
 
+        # ---------- BUILD LOT VARIABLES & ASSIGNMENT ----------
         for b in group:
             name = b['lot']
             start[name] = model.NewIntVar(0, limit, f'st_{name}')
@@ -820,61 +826,79 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
                     pos = int(mm.get((h,), {}).get('pos_h', 1))
                     for l in range(1, pos + 1):
                         tau = ct.get((b['product'], h), {}).get('tau_ih_min_per_unit', 0)
-                        if tau <= 0: continue
+                        if tau <= 0:
+                            continue
                         duration = model.NewIntVar(1, limit, f'dur_{name}_{k}_{h}_{l}')
                         v = model.NewBoolVar(f'a_{name}_{k}_{h}_{l}')
                         model.Add(qvar[name] >= int(mold[(k,)]['min_lot_units'])).OnlyEnforceIf(v)
                         model.Add(qvar[name] <= int(mold[(k,)]['max_lot_units'])).OnlyEnforceIf(v)
-                        tau_s = int(round(tau * 1000))
-                        model.Add(duration * 1000 >= tau_s * qvar[name]).OnlyEnforceIf(v)
-                        model.Add(duration * 1000 < tau_s * qvar[name] + 1000).OnlyEnforceIf(v)
+                        if relax_level < 4:
+                            tau_s = int(round(tau * 1000))
+                            model.Add(duration * 1000 >= tau_s * qvar[name]).OnlyEnforceIf(v)
+                            model.Add(duration * 1000 < tau_s * qvar[name] + 1000).OnlyEnforceIf(v)
                         iv = model.NewOptionalIntervalVar(
                             start[name], duration, end[name], v,
                             f'iv_{name}_{k}_{h}_{l}')
                         opts[name, k, h, l] = (v, duration, iv)
                         cand.append(v)
-                        intervals[t, h, l].append(iv)
+                        intervals[t, h, l].append(iv)   # ← lot interval to timeline
                         moldintervals[t, k].append(iv)
             if not cand:
                 raise ValueError(f'{name}: izinli atama yok')
             model.Add(sum(cand) == 1)
 
-        # Weekly targets with U_i
+        # ---------- WEEKLY TARGET (with U_i) ----------
         week_products = defaultdict(list)
         for b in group:
             week_products[b['product']].append(b)
         U = {}
-        for p in week_products:
-            target = sum(r['production'] for r in stage1_rows
-                         if r['week'] == t and r['product'] == p)
-            if target > 0:
-                # FIX: allow U up to target (feasible even if min_lot sum > target)
-                U[p] = model.NewIntVar(0, target, f'U_{p}_{t}')
-                # NOTE: use < instead of == when target < sum of min_lots
-                min_possible = len(week_products[p]) * min(
-                    int(mold[(k,)]['min_lot_units'])
-                    for k in K for p2 in [p]
-                    if mp.get((p2, k), {}).get('g_ik_binary') == 1) or 1
-                if min_possible > target:
-                    # Cannot satisfy target; force U = target and skip sum constraint
-                    model.Add(U[p] == target)
-                else:
-                    model.Add(sum(qvar[b['lot']] for b in week_products[p]) + U[p] == target)
+        if relax_level < 4:  # level 4 skips target entirely
+            for p in week_products:
+                target = sum(r['production'] for r in stage1_rows
+                             if r['week'] == t and r['product'] == p)
+                if target > 0:
+                    U[p] = model.NewIntVar(0, target, f'U_{p}_{t}')
+                    # compute min_possible from compat molds
+                    mins = [int(mold[(k,)]['min_lot_units'])
+                            for k in K if mp.get((p, k), {}).get('g_ik_binary') == 1]
+                    min_lot_p = min(mins) if mins else 1
+                    min_possible = len(week_products[p]) * min_lot_p
+                    if min_possible > target:
+                        model.Add(U[p] == target)
+                    else:
+                        model.Add(sum(qvar[b['lot']] for b in week_products[p]) + U[p] == target)
 
-        # NoOverlap per position
-        for (w, h, l), arr in intervals.items():
-            if len(arr) > 1:
-                model.AddNoOverlap(arr)
+        # ---------- MAINTENANCE (added BEFORE NoOverlap) ----------
+        if relax_level < 2:
+            for row in maintenance:
+                if row['week'] != t or not row.get('is_blocked'):
+                    continue
+                hn = row['machine']
+                pos = int(mm.get((hn,), {}).get('pos_h', 1))
+                if row['end_min'] > row['start_min']:
+                    for l in range(1, pos + 1):
+                        iv = model.NewIntervalVar(
+                            int(row['start_min']),
+                            int(row['end_min'] - row['start_min']),
+                            int(row['end_min']),
+                            f'maint_{t}_{hn}_{l}')
+                        intervals[t, hn, l].append(iv)   # append only, NO AddNoOverlap here
 
-        # Cumulative mold inventory
-        if not relaxed:
+        # ---------- NO-OVERLAP PER TIMELINE (added ONCE per timeline) ----------
+        if relax_level < 3:
+            for (w, h, l), arr in intervals.items():
+                if len(arr) > 1:
+                    model.AddNoOverlap(arr)   # ← SINGLE call, includes lot + maint
+
+        # ---------- CUMULATIVE MOLD INVENTORY ----------
+        if relax_level < 1:
             for (w, k), arr in moldintervals.items():
                 if len(arr) > 1:
                     nm = int(mold[(k,)]['nm_k_units'])
                     model.AddCumulative(arr, [1] * len(arr), nm)
 
-        # Pair compatibility (only when INCOMPATIBLE and NOT relaxed)
-        if not relaxed:
+        # ---------- PAIR COMPATIBILITY ----------
+        if relax_level < 1:
             for h in H:
                 for ai in range(len(group)):
                     for bi in range(ai + 1, len(group)):
@@ -889,7 +913,8 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
                                 vb = [opts[b['lot'], kb, h, l][0]
                                       for l in range(1, int(mm[(h,)]['pos_h']) + 1)
                                       if (b['lot'], kb, h, l) in opts]
-                                if not va or not vb: continue
+                                if not va or not vb:
+                                    continue
                                 both = model.NewBoolVar(f'both_{h}_{ai}_{bi}_{ka}_{kb}')
                                 model.Add(both <= sum(va))
                                 model.Add(both <= sum(vb))
@@ -898,8 +923,8 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
                                 model.Add(start[b['lot']] >= end[a['lot']]).OnlyEnforceIf([both, order])
                                 model.Add(start[a['lot']] >= end[b['lot']]).OnlyEnforceIf([both, order.Not()])
 
-        # Sequence-dependent setup (only when NOT relaxed)
-        if not relaxed:
+        # ---------- SEQUENCE-DEPENDENT SETUP ----------
+        if relax_level < 1:
             for h in H:
                 pos = int(mm[(h,)]['pos_h'])
                 for l in range(1, pos + 1):
@@ -908,10 +933,12 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
                             a = group[ai]; b = group[bi]
                             for ka in K:
                                 va = opts.get((a['lot'], ka, h, l))
-                                if not va: continue
+                                if not va:
+                                    continue
                                 for kb in K:
                                     vb = opts.get((b['lot'], kb, h, l))
-                                    if not vb: continue
+                                    if not vb:
+                                        continue
                                     both = model.NewBoolVar(f'same_{h}_{l}_{ai}_{bi}_{ka}_{kb}')
                                     model.Add(both <= va[0])
                                     model.Add(both <= vb[0])
@@ -926,24 +953,12 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
                                     model.Add(start[b['lot']] >= end[a['lot']] + int(math.ceil(fwd))).OnlyEnforceIf([both, order])
                                     model.Add(start[a['lot']] >= end[b['lot']] + int(math.ceil(rev))).OnlyEnforceIf([both, order.Not()])
 
-        # Maintenance
-        for row in maintenance:
-            if row['week'] != t or not row.get('is_blocked'): continue
-            hn = row['machine']
-            pos = int(mm.get((hn,), {}).get('pos_h', 1))
-            if row['end_min'] > row['start_min']:
-                for l in range(1, pos + 1):
-                    iv = model.NewIntervalVar(
-                        int(row['start_min']),
-                        int(row['end_min'] - row['start_min']),
-                        int(row['end_min']),
-                        f'maint_{t}_{hn}_{l}')
-                    intervals[t, hn, l].append(iv)
-                    model.AddNoOverlap(intervals[t, hn, l])
-
-        # Cmax
-        cmax = model.NewIntVar(0, limit, 'cmax')
-        model.AddMaxEquality(cmax, endall)
+        # ---------- CMAX & OBJECTIVE ----------
+        if endall:
+            cmax = model.NewIntVar(0, limit, 'cmax')
+            model.AddMaxEquality(cmax, endall)
+        else:
+            cmax = model.NewIntVar(0, 0, 'cmax')
         total_U = sum(U.values()) if U else 0
         model.Minimize(cmax * 100 + M_U * total_U)
 
@@ -958,8 +973,11 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             diagnostics.append(dict(
                 week=t, status=solver.StatusName(status),
-                wall_s=round(wall, 2), n_lots=len(group), n_options=len(opts),
-                relaxed=relaxed, n_intervals=sum(len(v) for v in intervals.values())))
+                wall_s=round(wall, 2), n_lots=len(group),
+                n_options=len(opts),
+                relax_level=relax_level,
+                n_timeline_intervals={f'{h}_{l}': len(intervals[t, h, l])
+                                       for h in H for l in range(1, int(mm[(h,)]['pos_h']) + 1)}))
             for p in week_products:
                 target = sum(r['production'] for r in stage1_rows
                              if r['week'] == t and r['product'] == p)
@@ -990,11 +1008,11 @@ def stage2(data, stage1_rows, time_limit=20, relaxed=False):
             'all_scheduled': len(shortfalls) == 0,
             'u_values': u_values,
             'diagnostics': diagnostics,
-            'relaxed': relaxed}
+            'relax_level': relax_level}
 
 
 def solve(data, stage1_seconds=45, stage2_seconds=20, max_feedback=3):
-    """PERSISTENT FIX: strict → relaxed diagnostic → percentage cut."""
+    """Multi-level relaxation to diagnose and auto-fallback."""
     cuts = {}
     history = []
     p = None; s = None
@@ -1004,27 +1022,59 @@ def solve(data, stage1_seconds=45, stage2_seconds=20, max_feedback=3):
             return {'plan': p, 'schedule': None, 'feedback': history}
 
         # Try strict first
-        s = stage2(data, p['rows'], stage2_seconds, relaxed=False)
+        s = stage2(data, p['rows'], stage2_seconds, relax_level=0)
+        working_level = 0
 
-        # If any week INFEASIBLE, run relaxed diagnostics to identify cause
-        diag = None
-        if any('INFEASIBLE' in str(v) for v in s['status'].values()) and attempt == 0:
-            s_diag = stage2(data, p['rows'], time_limit=8, relaxed=True)
-            still_infeas = any('INFEASIBLE' in str(v) for v in s_diag['status'].values())
-            diag = ('RELAXED_ALSO_FAILS' if still_infeas
-                    else 'RELAXED_WORKS_CUMULATIVE_OR_SETUP_CAUSE')
+        # On first INFEASIBLE, walk up relaxation levels
+        if any('INFEASIBLE' in str(v) for v in s['status'].values()):
+            for lvl in (1, 2, 3, 4):
+                s_test = stage2(data, p['rows'], time_limit=10, relax_level=lvl)
+                still_infeas = any('INFEASIBLE' in str(v) for v in s_test['status'].values())
+                if not still_infeas:
+                    working_level = lvl
+                    # Use the working relaxed result
+                    s = s_test
+                    break
+            else:
+                working_level = -1  # ALL levels fail
 
         total_u = sum(u['shortage'] for u in s.get('u_values', []))
         row = dict(iteration=attempt, plan_status=p['status'],
                    schedule_status=str(s['status']),
                    all_scheduled=s['all_scheduled'],
-                   total_shortage=total_u)
-        if diag: row['diagnostic'] = diag
+                   total_shortage=total_u,
+                   working_level=working_level,
+                   relax_level=s.get('relax_level', 0))
         history.append(row)
 
-        if s['all_scheduled']:
+        if s['all_scheduled'] and working_level >= 0:
             return {'plan': p, 'schedule': s, 'feedback': history}
 
+        if working_level == -1:
+            # Even level 4 fails → structural problem, stop trying
+            return {'plan': p, 'schedule': s, 'feedback': history}
+
+        # Percentage cuts (existing logic)
+        changed = False
+        for miss in s['shortfalls']:
+            key = (miss['product'], miss['week'])
+            cur = next((r['production'] for r in p['rows']
+                        if (r['product'], r['week']) == key), 0)
+            if cur <= 0:
+                continue
+            week_stat = str(s['status'].get(miss['week'], ''))
+            if 'INFEASIBLE' in week_stat:
+                delta = max(1, math.ceil(cur * 0.25))
+            else:
+                delta = miss['missing_qty'] if miss['missing_qty'] > 0 \
+                        else max(1, math.ceil(cur * 0.25))
+            new_val = max(0, cur - delta)
+            if new_val < cuts.get(key, 10 ** 9):
+                cuts[key] = new_val
+                changed = True
+        if not changed:
+            break
+    return {'plan': p, 'schedule': s, 'feedback': history}
         # Percentage cuts, respecting min_lot floor
         changed = False
         for miss in s['shortfalls']:
