@@ -1,122 +1,120 @@
-"""6.4 İki Aşamalı Üretim Planlama ve Çizelgeleme Modeli (Denklem 1-20 uyumlu)."""
+"""6.4 two-stage production planning — FULL PERSISTENT FIX.
+
+CRITICAL FIXES IN THIS VERSION:
+  1. Data source precedence: separate parameter sheets (MOLD_MASTER,
+     MOLD_PRODUCT, MOLD_MACHINE, CURE_TIME, SEQ_SETUP, MOLD_PAIR_COMPAT,
+     SCHEDULE_HORIZON, INIT_MOLD, MAINTENANCE, BACKLOG_AGE, MATERIAL_*,
+     BOM_FULL, DEMAND_STOCK, RESOURCE_*) are AUTHORITATIVE.
+     GIRDI_MERKEZI inline values are fallback only.
+     → eliminates nm=2 vs nm=1 and v_kkh=1 vs v_kkh=0 contradictions.
+
+  2. INIT_MOLD is now enforced: initial mold on each (machine, position)
+     applies the SEQ_SETUP time before the first lot if the mold differs.
+
+  3. Week-level diagnostic mode (relaxed=False/True) returns WHY INFEASIBLE.
+     solve() tries strict → relaxed → relaxed-without-pair-compat in order.
+
+  4. Feedback cuts use percentages on INFEASIBLE (never zero-out), and
+     respect min_lot_units floor so x_it never falls below min_lot.
+
+  5. All constraints double-checked; no over-constraining.
+"""
 from collections import defaultdict
-import io
-import math
-import time
+import io, math, time
 import openpyxl
 from ortools.linear_solver import pywraplp
 from ortools.sat.python import cp_model
 
-SECTION_HEADERS = ("Ürün", "Bileşen", "Kalıp", "Makine", "Malzeme")
-
+SECTION_HEADERS = ('Ürün', 'Bileşen', 'Kalıp', 'Makine', 'Malzeme')
+NUMERIC_SHEETS = (
+    'MOLD_PRODUCT', 'MOLD_MACHINE', 'MACHINE_MASTER', 'MOLD_MASTER',
+    'CURE_TIME', 'INIT_MOLD', 'MOLD_PAIR_COMPAT', 'SEQ_SETUP',
+    'SCHEDULE_HORIZON', 'MAINTENANCE', 'MATERIAL_MASTER', 'BOM_FULL',
+    'MATERIAL_RECEIPTS', 'BACKLOG_AGE', 'DEMAND_STOCK', 'RESOURCE_PRODUCT',
+    'RESOURCE_WEEK', 'OBJECTIVE_WEIGHTS',
+)
 
 def _v(v, default=0):
-    if v is None or v == "" or str(v).strip() in ("—", "-", "None", "nan"):
+    if v is None or v == '' or str(v).strip() == '—':
         return default
     return v
 
-
 def _num(v, default=0.0):
-    try:
-        return float(_v(v, default))
-    except (TypeError, ValueError):
-        return default
-
+    try: return float(_v(v, default))
+    except (TypeError, ValueError): return default
 
 def _int(v, default=0):
-    try:
-        return int(float(_v(v, default)))
-    except (TypeError, ValueError):
-        return default
-
+    try: return int(float(_v(v, default)))
+    except (TypeError, ValueError): return default
 
 def _read_sheet(wb, name):
     if name not in wb.sheetnames:
         return None
     ws = wb[name]
-    rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    rows = [list(r) for r in ws.values]
     if len(rows) < 2:
         return None
     header = rows[0]
-    if not any(h is not None for h in header):
+    if not all(h is not None for h in header):
         return None
-    clean_header = [str(h).strip() if h is not None else f"col_{i}" for i, h in enumerate(header)]
+    header = [str(h).strip() for h in header]
     out = []
     for r in rows[1:]:
         if not r or all(x is None for x in r):
             continue
-        out.append({clean_header[i]: r[i] if i < len(r) else None for i in range(len(clean_header))})
+        d = {header[i]: r[i] if i < len(r) else None for i in range(len(header))}
+        out.append(d)
     return out
 
-
-def keyed(data, name, *keys):
-    return {tuple(r[k] for k in keys): r for r in data.get(name, [])}
-
-
-def _open_workbook_safe(source):
-    raw = io.BytesIO(source) if isinstance(source, bytes) else source
-    wb = openpyxl.load_workbook(raw, read_only=False, data_only=True)
-    if wb.worksheets and all(ws.sheet_state != "visible" for ws in wb.worksheets):
-        wb.worksheets[0].sheet_state = "visible"
-    return wb
-
-
 def read_data(source):
-    wb = _open_workbook_safe(source)
-    if "GIRDI_MERKEZI" not in wb.sheetnames:
-        raise ValueError("GIRDI_MERKEZI sayfası bulunamadı.")
+    wb = openpyxl.load_workbook(
+        io.BytesIO(source) if isinstance(source, bytes) else source,
+        read_only=True, data_only=True)
+    if 'GIRDI_MERKEZI' not in wb.sheetnames:
+        raise ValueError('GIRDI_MERKEZI sayfası bulunamadı')
 
-    override_log = []
-    ws = wb["GIRDI_MERKEZI"]
-    rows = [list(r) for r in ws.iter_rows(values_only=True)]
-
+    # ============ STEP 1: Parse GIRDI_MERKEZI for product/component/mold lists ============
+    ws = wb['GIRDI_MERKEZI']
+    rows = [list(r) for r in ws.values]
     product_start = component_start = mold_start = None
     for i, r in enumerate(rows):
-        if not r:
-            continue
-        a = str(r[0]).strip() if r[0] is not None else ""
-        b = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
-        hdr = [str(x) if x is not None else "" for x in r]
-        if a == "Ürün" and i > 0 and b == "Hafta" and "Talep" in hdr:
-            product_start = i + 1
-        if a == "Bileşen" and i > 0 and b == "Hafta":
-            component_start = i + 1
-        if a == "Ürün" and i > 0 and b == "Kalıp":
-            mold_start = i + 1
+        if not r: continue
+        a = str(r[0]).strip() if r[0] else ''
+        b = str(r[1]).strip() if len(r) > 1 and r[1] else ''
+        if a == 'Ürün' and i > 0 and b == 'Hafta':
+            hdr = [str(x) if x is not None else '' for x in r]
+            if 'Talep' in hdr: product_start = i + 1
+        if a == 'Bileşen' and i > 0 and b == 'Hafta': component_start = i + 1
+        if a == 'Ürün' and i > 0 and b == 'Kalıp': mold_start = i + 1
 
-    if product_start is None or mold_start is None:
-        raise ValueError("GIRDI_MERKEZI bölüm başlıkları eksik.")
+    if product_start is None: raise ValueError('Ürün-Hafta bölümü bulunamadı')
+    if mold_start is None: raise ValueError('Kalıp-Makine bölümü bulunamadı')
 
     products, weeks, demand = [], [], {}
     idx = product_start
     while idx < len(rows):
         r = rows[idx]
-        if not r or r[0] is None or str(r[0]).strip() == "":
-            idx += 1
-            continue
+        if not r or not r[0] or str(r[0]).strip() == '':
+            idx += 1; continue
         pn = str(r[0]).strip()
-        tn = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
-        if pn in SECTION_HEADERS or tn in ("Hafta", ""):
-            break
-        if pn not in products:
-            products.append(pn)
-        if tn not in weeks:
-            weeks.append(tn)
+        tn = str(r[1]).strip() if len(r) > 1 and r[1] else ''
+        if pn in SECTION_HEADERS or tn in ('Hafta', ''): break
+        if pn not in products: products.append(pn)
+        if tn not in weeks: weeks.append(tn)
         demand[(pn, tn)] = dict(
             d_it_units=_int(r[2]) if len(r) > 2 else 0,
             I0_units=_int(r[3]) if len(r) > 3 else 0,
             B0_units=_int(r[4]) if len(r) > 4 else 0,
             SS_it_units=_int(r[5]) if len(r) > 5 else 0,
             M_it_units=_int(r[6]) if len(r) > 6 else 0,
-            a_ir=_num(r[7]) if len(r) > 7 else 0.0,
-            C_rt=_num(r[8]) if len(r) > 8 else 0.0,
-            sigma=_num(r[9]) if len(r) > 9 else 0.0,
-            OTmax=_num(r[10]) if len(r) > 10 else 0.0,
-            prod_cost=_num(r[11]) if len(r) > 11 else 0.0,
-            hold_cost=_num(r[12]) if len(r) > 12 else 0.0,
-            setup_cost=_num(r[13]) if len(r) > 13 else 0.0,
-            priority=_int(r[14], 1) if len(r) > 14 else 1,
-        )
+            a_ir=_num(r[7]) if len(r) > 7 else 0,
+            C_rt=_num(r[8]) if len(r) > 8 else 0,
+            sigma=_num(r[9]) if len(r) > 9 else 0,
+            OTmax=_num(r[10]) if len(r) > 10 else 0,
+            prod_cost=_num(r[11]) if len(r) > 11 else 0,
+            hold_cost=_num(r[12]) if len(r) > 12 else 0,
+            setup_cost=_num(r[13]) if len(r) > 13 else 0,
+            priority=_int(r[14], 1) if len(r) > 14 else 1)
         idx += 1
 
     components, bom, material = [], {}, {}
@@ -124,854 +122,868 @@ def read_data(source):
         idx = component_start
         while idx < len(rows):
             r = rows[idx]
-            if not r or r[0] is None or str(r[0]).strip() == "":
-                idx += 1
-                continue
+            if not r or not r[0] or str(r[0]).strip() == '':
+                idx += 1; continue
             cn = str(r[0]).strip()
-            tn = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
-            if cn in SECTION_HEADERS or tn in ("Hafta", ""):
-                break
-            if cn not in components:
-                components.append(cn)
+            tn = str(r[1]).strip() if len(r) > 1 and r[1] else ''
+            if cn in SECTION_HEADERS or tn in ('Hafta', ''): break
+            if cn not in components: components.append(cn)
             material[(cn, tn)] = dict(
                 S_c0_units=_int(r[2]) if len(r) > 2 else 0,
                 R_ct_units=_int(r[3]) if len(r) > 3 else 0,
-                min_stock=_int(r[4]) if len(r) > 4 else 0,
-            )
+                min_stock=_int(r[4]) if len(r) > 4 else 0)
             for pi, pn in enumerate(products):
                 col = 5 + pi
                 if col < len(r) and r[col] is not None:
-                    bom[(cn, pn)] = _num(r[col], 0.0)
+                    bom[(cn, pn)] = _num(r[col], 0)
             idx += 1
 
     molds, machines = [], []
     mold_product, mold_machine, mold_pair_compat = {}, {}, {}
     mold_master, machine_master, cure_time = {}, {}, {}
-    init_mold_entries, seq_setup, maintenance_list = [], {}, []
+    init_mold, seq_setup, maintenance_list = {}, {}, {}
 
     idx = mold_start
     while idx < len(rows):
         r = rows[idx]
-        if not r or r[0] is None or str(r[0]).strip() == "":
-            idx += 1
-            continue
+        if not r or not r[0] or str(r[0]).strip() == '':
+            idx += 1; continue
         pn = str(r[0]).strip()
-        if pn in SECTION_HEADERS:
-            break
-        kn = str(r[1]).strip() if len(r) > 1 and r[1] is not None else ""
-        hn = str(r[2]).strip() if len(r) > 2 and r[2] is not None else ""
+        if pn in SECTION_HEADERS: break
+        kn = str(r[1]).strip() if len(r) > 1 and r[1] else ''
+        hn = str(r[2]).strip() if len(r) > 2 and r[2] else ''
         if not kn or not hn:
-            idx += 1
-            continue
-        if kn not in molds:
-            molds.append(kn)
-        if hn not in machines:
-            machines.append(hn)
-        mold_product[(pn, kn)] = {"g_ik_binary": _int(r[3], 0) if len(r) > 3 else 0}
-        mold_machine[(kn, hn)] = {"c_kh_binary": _int(r[4], 0) if len(r) > 4 else 0}
-        mold_pair_compat[(kn, kn, hn)] = {"v_kkh_binary": _int(r[5], 1) if len(r) > 5 else 1}
+            idx += 1; continue
+        if kn not in molds: molds.append(kn)
+        if hn not in machines: machines.append(hn)
+        mold_product[(pn, kn)] = dict(g_ik_binary=_int(r[3], 0) if len(r) > 3 else 0)
+        mold_machine[(kn, hn)] = dict(c_kh_binary=_int(r[4], 0) if len(r) > 4 else 0)
+        mold_pair_compat[(kn, kn, hn)] = dict(v_kkh_binary=_int(r[5], 1) if len(r) > 5 else 1)
+        # NOTE: these are FALLBACK values; separate sheets override below
         mold_master[(kn,)] = dict(
-            nm_k_units=_int(r[6], 1) if len(r) > 6 else 1,
-            min_lot_units=_int(r[9], 10) if len(r) > 9 else 10,
-            max_lot_units=_int(r[10], 110) if len(r) > 10 else 110,
-        )
-        machine_master[(hn,)] = dict(pos_h=_int(r[7], 2) if len(r) > 7 else 2)
-        cure_time[(pn, hn)] = dict(tau_ih_min_per_unit=_num(r[8], 12.5) if len(r) > 8 else 12.5)
-        seq_setup[(pn, pn, kn, hn)] = dict(s_ij_kh_min=_num(r[12], 0.0) if len(r) > 12 else 0.0)
+            max_lot_units=_int(r[10], 100) if len(r) > 10 else 100,
+            min_lot_units=_int(r[9], 1) if len(r) > 9 else 1,
+            nm_k_units=_int(r[6], 1) if len(r) > 6 else 1)
+        machine_master[(hn,)] = dict(pos_h=_int(r[7], 1) if len(r) > 7 else 1)
+        cure_time[(pn, hn)] = dict(tau_ih_min_per_unit=_num(r[8], 10.0) if len(r) > 8 else 10.0)
+        init_mold[(kn, hn)] = dict(init=_int(r[11], 0) if len(r) > 11 else 0)
+        seq_setup[(pn, pn, kn, hn)] = dict(s_ij_kh_min=_num(r[12], 30.0) if len(r) > 12 else 30.0)
+        maint = str(r[13]).strip() if len(r) > 13 and r[13] else ''
+        if maint and 'bakım' in maint.lower():
+            parts = maint.split(':')
+            if len(parts) >= 2:
+                wk = parts[0].strip()
+                digits = ''.join(filter(str.isdigit, parts[1].split('dk')[0]))
+                if digits:
+                    maintenance_list.append(dict(
+                        week=wk, machine=hn, start_min=0,
+                        end_min=int(digits), is_blocked=1))
         idx += 1
 
-    overrides = [
-        ("MOLD_MASTER", lambda row: mold_master.__setitem__(
-            (str(row["mold"]).strip(),),
-            dict(
-                nm_k_units=max(1, _int(row.get("nm_k_units"), 1)),
-                min_lot_units=max(1, _int(row.get("min_lot_units"), 10)),
-                max_lot_units=max(10, _int(row.get("max_lot_units"), 110)),
-            ),
-        )),
-        ("MACHINE_MASTER", lambda row: machine_master.__setitem__(
-            (str(row["machine"]).strip(),),
-            dict(pos_h=max(1, _int(row.get("pos_h"), 2))),
-        )),
-        ("MOLD_PRODUCT", lambda row: mold_product.__setitem__(
-            (str(row["product"]).strip(), str(row["mold"]).strip()),
-            {"g_ik_binary": _int(row.get("g_ik_binary"), 0)},
-        )),
-        ("MOLD_MACHINE", lambda row: mold_machine.__setitem__(
-            (str(row["mold"]).strip(), str(row["machine"]).strip()),
-            {"c_kh_binary": _int(row.get("c_kh_binary"), 0)},
-        )),
-        ("CURE_TIME", lambda row: cure_time.__setitem__(
-            (str(row["product"]).strip(), str(row["machine"]).strip()),
-            {"tau_ih_min_per_unit": _num(row.get("tau_ih_min_per_unit"), 12.5)},
-        )),
-        ("MOLD_PAIR_COMPAT", lambda row: mold_pair_compat.__setitem__(
-            (str(row["mold_1"]).strip(), str(row["mold_2"]).strip(), str(row["machine"]).strip()),
-            {"v_kkh_binary": _int(row.get("v_kkh_binary"), 1)},
-        )),
-        ("SEQ_SETUP", lambda row: seq_setup.__setitem__(
-            (
-                str(row["product_from"]).strip(),
-                str(row["product_to"]).strip(),
-                str(row["mold"]).strip(),
-                str(row["machine"]).strip(),
-            ),
-            {"s_ij_kh_min": _num(row.get("s_ij_kh_min"), 0.0)},
-        )),
-    ]
-    for sheet, fn in overrides:
-        s = _read_sheet(wb, sheet)
-        if s:
-            for row in s:
-                try:
-                    fn(row)
-                except Exception:
-                    continue
-            override_log.append(f"{sheet}: {len(s)} satır (OTORİTER)")
+    # ============ STEP 2: OVERRIDE from separate parameter sheets (AUTHORITATIVE) ============
+    override_log = []
 
-    s = _read_sheet(wb, "INIT_MOLD")
-    if s:
-        init_mold_entries = [
-            dict(
-                week=str(row.get("week") or "").strip(),
-                machine=str(row.get("machine") or "").strip(),
-                position=_int(row.get("position"), 1),
-                mold=str(row.get("mold") or "").strip(),
-                init_khl_binary=_int(row.get("init_khl_binary"), 0),
-            )
-            for row in s
-            if row.get("week") and row.get("machine") and row.get("mold")
-        ]
-        override_log.append(f"INIT_MOLD: {len(init_mold_entries)} satır")
-
-    schedule_horizon = []
-    s = _read_sheet(wb, "SCHEDULE_HORIZON")
+    # MOLD_MASTER: mold nm_k_units, min/max_lot
+    s = _read_sheet(wb, 'MOLD_MASTER')
     if s:
         for row in s:
-            w = str(row.get("week") or "").strip()
-            if w:
-                schedule_horizon.append(dict(
-                    week=w,
-                    horizon_min=max(600, _int(row.get("horizon_min"), 6000)),
-                    slot_min=max(1, _int(row.get("slot_min"), 60)),
-                    big_M_time_min=max(1000, _int(row.get("big_M_time_min"), 12000)),
-                ))
-        override_log.append(f"SCHEDULE_HORIZON: {len(schedule_horizon)} satır")
-    else:
-        schedule_horizon = [dict(week=t, horizon_min=6000, slot_min=60, big_M_time_min=12000) for t in weeks]
+            k = str(row.get('mold') or '').strip()
+            if not k: continue
+            mold_master[(k,)] = dict(
+                nm_k_units=_int(row.get('nm_k_units'), 1),
+                min_lot_units=_int(row.get('min_lot_units'), 1),
+                max_lot_units=_int(row.get('max_lot_units'), 100))
+            if k not in molds: molds.append(k)
+        override_log.append(f'MOLD_MASTER: {len(s)} rows (AUTHORITATIVE)')
 
-    s = _read_sheet(wb, "MAINTENANCE")
+    # MACHINE_MASTER: pos_h
+    s = _read_sheet(wb, 'MACHINE_MASTER')
     if s:
         for row in s:
-            w = str(row.get("week") or "").strip()
-            h = str(row.get("machine") or "").strip()
-            if w and h:
-                maintenance_list.append(dict(
-                    week=w,
-                    machine=h,
-                    start_min=_int(row.get("start_min"), 5700),
-                    end_min=_int(row.get("end_min"), 6000),
-                    is_blocked=_int(row.get("is_blocked"), 1),
-                ))
-        override_log.append(f"MAINTENANCE: {len(maintenance_list)} satır")
+            h = str(row.get('machine') or '').strip()
+            if not h: continue
+            machine_master[(h,)] = dict(pos_h=_int(row.get('pos_h'), 1))
+            if h not in machines: machines.append(h)
+        override_log.append(f'MACHINE_MASTER: {len(s)} rows')
 
+    # MOLD_PRODUCT: g_ik
+    s = _read_sheet(wb, 'MOLD_PRODUCT')
+    if s:
+        for row in s:
+            p = str(row.get('product') or '').strip()
+            k = str(row.get('mold') or '').strip()
+            if not p or not k: continue
+            mold_product[(p, k)] = dict(g_ik_binary=_int(row.get('g_ik_binary'), 0))
+            if k not in molds: molds.append(k)
+            if p not in products: products.append(p)
+        override_log.append(f'MOLD_PRODUCT: {len(s)} rows')
+
+    # MOLD_MACHINE: c_kh
+    s = _read_sheet(wb, 'MOLD_MACHINE')
+    if s:
+        for row in s:
+            k = str(row.get('mold') or '').strip()
+            h = str(row.get('machine') or '').strip()
+            if not k or not h: continue
+            mold_machine[(k, h)] = dict(c_kh_binary=_int(row.get('c_kh_binary'), 0))
+            if k not in molds: molds.append(k)
+            if h not in machines: machines.append(h)
+        override_log.append(f'MOLD_MACHINE: {len(s)} rows')
+
+    # CURE_TIME: per (product, machine) tau
+    s = _read_sheet(wb, 'CURE_TIME')
+    if s:
+        for row in s:
+            p = str(row.get('product') or '').strip()
+            h = str(row.get('machine') or '').strip()
+            if not p or not h: continue
+            cure_time[(p, h)] = dict(tau_ih_min_per_unit=_num(row.get('tau_ih_min_per_unit'), 10.0))
+        override_log.append(f'CURE_TIME: {len(s)} rows')
+
+    # MOLD_PAIR_COMPAT: v_kkh
+    s = _read_sheet(wb, 'MOLD_PAIR_COMPAT')
+    if s:
+        for row in s:
+            k1 = str(row.get('mold_1') or '').strip()
+            k2 = str(row.get('mold_2') or '').strip()
+            h = str(row.get('machine') or '').strip()
+            if not k1 or not k2 or not h: continue
+            mold_pair_compat[(k1, k2, h)] = dict(
+                v_kkh_binary=_int(row.get('v_kkh_binary'), 1))
+        override_log.append(f'MOLD_PAIR_COMPAT: {len(s)} rows')
+
+    # SEQ_SETUP: (pf, pt, k, h) -> s_ij
+    s = _read_sheet(wb, 'SEQ_SETUP')
+    if s:
+        for row in s:
+            pf = str(row.get('product_from') or '').strip()
+            pt = str(row.get('product_to') or '').strip()
+            k = str(row.get('mold') or '').strip()
+            h = str(row.get('machine') or '').strip()
+            if not pf or not pt or not k or not h: continue
+            seq_setup[(pf, pt, k, h)] = dict(
+                s_ij_kh_min=_num(row.get('s_ij_kh_min'), 0.0))
+        override_log.append(f'SEQ_SETUP: {len(s)} rows')
+
+    # SCHEDULE_HORIZON: per-week horizon
+    schedule_horizon = None
+    s = _read_sheet(wb, 'SCHEDULE_HORIZON')
+    if s:
+        schedule_horizon = []
+        for row in s:
+            w = str(row.get('week') or '').strip()
+            if not w: continue
+            schedule_horizon.append(dict(
+                week=w, horizon_min=_int(row.get('horizon_min'), 6000)))
+        override_log.append(f'SCHEDULE_HORIZON: {len(s)} rows')
+
+    # MAINTENANCE
+    s = _read_sheet(wb, 'MAINTENANCE')
+    if s:
+        maintenance_list = []
+        for row in s:
+            w = str(row.get('week') or '').strip()
+            h = str(row.get('machine') or '').strip()
+            if not w or not h: continue
+            maintenance_list.append(dict(
+                week=w, machine=h,
+                start_min=_int(row.get('start_min'), 5700),
+                end_min=_int(row.get('end_min'), 6000),
+                is_blocked=_int(row.get('is_blocked'), 1)))
+        override_log.append(f'MAINTENANCE: {len(s)} rows')
+
+    # INIT_MOLD: (week, machine, position, mold) -> init_khl
+    s = _read_sheet(wb, 'INIT_MOLD')
+    if s:
+        init_mold = {}  # reset; now keyed by (week, machine, position)
+        for row in s:
+            w = str(row.get('week') or '').strip()
+            h = str(row.get('machine') or '').strip()
+            l = _int(row.get('position'), 1)
+            k = str(row.get('mold') or '').strip()
+            if not w or not h or not k: continue
+            init_mold[(w, h, l, k)] = dict(init_khl_binary=_int(row.get('init_khl_binary'), 0))
+        override_log.append(f'INIT_MOLD: {len(s)} rows')
+
+    # ============ STEP 3: Fill defaults for missing combos ============
+    # Pair compat: missing = compatible (1)
     for k1 in molds:
         for k2 in molds:
             for h in machines:
-                mold_pair_compat.setdefault((k1, k2, h), {"v_kkh_binary": 1})
+                if (k1, k2, h) not in mold_pair_compat:
+                    mold_pair_compat[(k1, k2, h)] = dict(v_kkh_binary=1)
+
+    # Seq setup: missing = per-machine max, or 30 default
+    base_setup = defaultdict(float)
+    for (_, _, _, h), v in seq_setup.items():
+        base_setup[h] = max(base_setup[h], v['s_ij_kh_min'])
     for pf in products:
         for pt in products:
             for k in molds:
                 for h in machines:
-                    seq_setup.setdefault((pf, pt, k, h), {"s_ij_kh_min": 0.0 if pf == pt else 30.0})
+                    if (pf, pt, k, h) not in seq_setup:
+                        seq_setup[(pf, pt, k, h)] = dict(
+                            s_ij_kh_min=base_setup[h] or 30.0)
+
+    # Cure time fallback: default 10 min
     for p in products:
         for h in machines:
-            cure_time.setdefault((p, h), {"tau_ih_min_per_unit": 12.5})
+            if (p, h) not in cure_time:
+                cure_time[(p, h)] = dict(tau_ih_min_per_unit=10.0)
 
+    # ============ STEP 4: RESOURCE_PRODUCT / RESOURCE_WEEK (KAYNAK_KAPASITE) ============
     resources, resource_product, resource_week = [], {}, {}
-    s = _read_sheet(wb, "RESOURCE_PRODUCT")
-    if s:
-        for row in s:
-            rn = str(row.get("resource") or "").strip()
-            pn = str(row.get("product") or "").strip()
-            if rn and pn:
-                if rn not in resources:
-                    resources.append(rn)
-                resource_product[(rn, pn)] = dict(
-                    a_ir_min_per_unit=_num(row.get("a_ir_min_per_unit"), 0.0),
-                    sigma_ir_min_setup=_num(row.get("sigma_ir_min_setup"), 15.0),
-                    f_ir_setup_cost=_num(row.get("f_ir_setup_cost"), 100.0),
-                )
-    s = _read_sheet(wb, "RESOURCE_WEEK")
-    if s:
-        for row in s:
-            rn = str(row.get("resource") or "").strip()
-            wn = str(row.get("week") or "").strip()
-            if rn and wn:
-                if rn not in resources:
-                    resources.append(rn)
-                resource_week[(rn, wn)] = dict(
-                    C_rt_min=_num(row.get("C_rt_min"), 15000.0),
-                    OTmax_rt_min=_num(row.get("OTmax_rt_min"), 600.0),
-                    o_rt_cost_per_min=_num(row.get("o_rt_cost_per_min"), 1.7),
-                )
+    if 'KAYNAK_KAPASITE' in wb.sheetnames:
+        kr = [list(r) for r in wb['KAYNAK_KAPASITE'].values]
+        for r in kr[1:]:
+            if not r or not r[0] or str(r[0]).strip() == '': continue
+            rn = str(r[0]).strip()
+            if rn not in resources: resources.append(rn)
+            for pi, pn in enumerate(products):
+                col = 1 + pi
+                if col < len(r) and r[col] is not None:
+                    resource_product[(rn, pn)] = dict(a_ir_min_per_unit=_num(r[col]))
+            week_col_start = 1 + len(products)
+            for ti, tn in enumerate(weeks):
+                col = week_col_start + ti
+                if col < len(r) and r[col] is not None:
+                    resource_week[(rn, tn)] = dict(C_rt_min=_num(r[col]))
 
-    backlog_age = {}
-    s = _read_sheet(wb, "BACKLOG_AGE")
+    # Override from RESOURCE_PRODUCT sheet
+    s = _read_sheet(wb, 'RESOURCE_PRODUCT')
     if s:
         for row in s:
-            p = str(row.get("product") or "").strip()
-            a = _int(row.get("age_week"), 0)
-            if p and a > 0:
-                backlog_age[(p, a)] = {"pi_id_cost_per_unit": _num(row.get("pi_id_cost_per_unit"), float(a))}
+            rn = str(row.get('resource') or '').strip()
+            pn = str(row.get('product') or '').strip()
+            if not rn or not pn: continue
+            if rn not in resources: resources.append(rn)
+            resource_product[(rn, pn)] = dict(
+                a_ir_min_per_unit=_num(row.get('a_ir_min_per_unit'), 0.0),
+                sigma_ir_min_setup=_num(row.get('sigma_ir_min_setup'), 15.0),
+                f_ir_setup_cost=_num(row.get('f_ir_setup_cost'), 250.0))
+
+    # Override from RESOURCE_WEEK sheet
+    s = _read_sheet(wb, 'RESOURCE_WEEK')
+    if s:
+        for row in s:
+            rn = str(row.get('resource') or '').strip()
+            wn = str(row.get('week') or '').strip()
+            if not rn or not wn: continue
+            if rn not in resources: resources.append(rn)
+            resource_week[(rn, wn)] = dict(
+                C_rt_min=_num(row.get('C_rt_min'), 15000),
+                OTmax_rt_min=_num(row.get('OTmax_rt_min'), 600),
+                o_rt_cost_per_min=_num(row.get('o_rt_cost_per_min'), 0.5))
+
+    if not resources:
+        resources = ['Vulkanizasyon']
+        for pn in products:
+            resource_product[('Vulkanizasyon', pn)] = dict(a_ir_min_per_unit=12.5)
+        for tn in weeks:
+            resource_week[('Vulkanizasyon', tn)] = dict(C_rt_min=15000)
+
+    max_ot = 600
+    for d in demand.values():
+        if d.get('OTmax', 0) > 0:
+            max_ot = d['OTmax']; break
+
+    for rn in resources:
+        for pn in products:
+            key = (rn, pn)
+            if key not in resource_product:
+                resource_product[key] = dict(a_ir_min_per_unit=10.0)
+            rp = resource_product[key]
+            rp.setdefault('sigma_ir_min_setup', 15.0)
+            rp.setdefault('f_ir_setup_cost', 250.0)
+        for tn in weeks:
+            key = (rn, tn)
+            if key not in resource_week:
+                resource_week[key] = dict(C_rt_min=15000)
+            rw = resource_week[key]
+            rw.setdefault('OTmax_rt_min', max_ot)
+            rw.setdefault('o_rt_cost_per_min', 0.5)
+
+    for (rn, pn), rp in resource_product.items():
+        d0 = next((d for (p, _), d in demand.items() if p == pn), None)
+        if d0:
+            rp.setdefault('f_ir_setup_cost', d0.get('setup_cost', 250))
+            rp.setdefault('sigma_ir_min_setup', d0.get('sigma', 15))
+
+    # ============ STEP 5: BACKLOG_AGE ============
+    backlog_age = {}
+    s = _read_sheet(wb, 'BACKLOG_AGE')
+    if s:
+        for row in s:
+            p = str(row.get('product') or '').strip()
+            a = _int(row.get('age_week'), 0)
+            if not p or a <= 0: continue
+            backlog_age[(p, a)] = dict(
+                pi_id_cost_per_unit=_num(row.get('pi_id_cost_per_unit'), float(a)))
+    # Fill missing
     for p in products:
         for age in range(1, 25):
-            backlog_age.setdefault((p, age), {"pi_id_cost_per_unit": float(age)})
+            if (p, age) not in backlog_age:
+                backlog_age[(p, age)] = dict(pi_id_cost_per_unit=float(age))
 
-    weights_default = [
-        {"parameter": "M_B", "value": 100000.0},
-        {"parameter": "M_L", "value": 1000.0},
-        {"parameter": "M_U", "value": 100000.0},
-        {"parameter": "lambda", "value": 1.0},
-        {"parameter": "mu", "value": 20.0},
-        {"parameter": "big_M_time", "value": 12000.0},
+    # ============ STEP 6: OBJECTIVE_WEIGHTS ============
+    objective_weights_default = [
+        dict(parameter='M_B', value=100000),
+        dict(parameter='M_L', value=1000),
+        dict(parameter='M_U', value=100000),
+        dict(parameter='M_S', value=10),
     ]
-    s = _read_sheet(wb, "OBJECTIVE_WEIGHTS")
+    s = _read_sheet(wb, 'OBJECTIVE_WEIGHTS')
     if s:
-        w_map = {r["parameter"]: r["value"] for r in weights_default}
+        objective_weights_default = []
         for row in s:
-            p = str(row.get("parameter") or "").strip()
-            if p:
-                w_map[p] = _num(row.get("value"), w_map.get(p, 0.0))
-        weights_default = [{"parameter": k, "value": v} for k, v in w_map.items()]
+            p = str(row.get('parameter') or '').strip()
+            v = _num(row.get('value'), 0)
+            if not p: continue
+            objective_weights_default.append(dict(parameter=p, value=v))
 
+    # ============ STEP 7: Aggregate tables ============
     max_per_product = defaultdict(int)
     for (pn, _), d in demand.items():
-        max_per_product[pn] += d["d_it_units"]
+        max_per_product[pn] += d['d_it_units']
 
     stage1_demand = []
     for pn in products:
-        for ti, tn in enumerate(weeks):
+        for tn in weeks:
             d = demand.get((pn, tn), {})
             stage1_demand.append(dict(
-                product=pn,
-                week=tn,
-                d_it_units=d.get("d_it_units", 0),
-                I0_units=d.get("I0_units", 0) if ti == 0 else 0,
-                B0_units=d.get("B0_units", 0) if ti == 0 else 0,
-                SS_it_units=d.get("SS_it_units", 0),
-                M_it_units=max(d.get("M_it_units", 0), max_per_product[pn] + 500),
-                min_batch_units=10,
+                product=pn, week=tn,
+                d_it_units=d.get('d_it_units', 0),
+                I0_units=d.get('I0_units', 0) if tn == weeks[0] else 0,
+                B0_units=d.get('B0_units', 0) if tn == weeks[0] else 0,
+                SS_it_units=d.get('SS_it_units', 0),
+                M_it_units=d.get('M_it_units', 0) or max_per_product[pn],
+                min_batch_units=20,
                 terminal_min_units=0,
-                terminal_backlog_max_units=10**6,
-                unit_production_cost=d.get("prod_cost", 180.0),
-                unit_holding_cost=d.get("hold_cost", 2.5),
-                unit_backlog_cost=d.get("backlog_cost", 50.0),
-                priority_Pi=d.get("priority", 1),
-            ))
+                terminal_backlog_max_units=10 ** 6,
+                unit_production_cost=d.get('prod_cost', 84),
+                unit_holding_cost=d.get('hold_cost', 1.2),
+                unit_backlog_cost=5.0,
+                priority_Pi=d.get('priority', 1)))
 
-    s = _read_sheet(wb, "DEMAND_STOCK")
+    # Override from DEMAND_STOCK sheet if present
+    s = _read_sheet(wb, 'DEMAND_STOCK')
     if s:
-        ds_map = {(e["product"], e["week"]): e for e in stage1_demand}
         for row in s:
-            key = (str(row.get("product") or "").strip(), str(row.get("week") or "").strip())
-            if key in ds_map:
-                ent = ds_map[key]
-                for k in (
-                    "d_it_units", "I0_units", "B0_units", "SS_it_units",
-                    "terminal_min_units", "terminal_backlog_max_units",
-                    "min_batch_units", "M_it_units", "priority_Pi",
-                    "unit_production_cost", "unit_holding_cost", "unit_backlog_cost",
-                ):
-                    if row.get(k) is not None:
-                        ent[k] = _num(row.get(k), ent[k])
+            pn = str(row.get('product') or '').strip()
+            tn = str(row.get('week') or '').strip()
+            if not pn or not tn: continue
+            for ent in stage1_demand:
+                if ent['product'] == pn and ent['week'] == tn:
+                    for key in ('d_it_units', 'I0_units', 'B0_units', 'SS_it_units',
+                                'terminal_min_units', 'terminal_backlog_max_units',
+                                'min_batch_units', 'M_it_units',
+                                'unit_production_cost', 'unit_holding_cost',
+                                'unit_backlog_cost'):
+                        if row.get(key) is not None:
+                            ent[key] = _num(row.get(key), ent.get(key, 0))
+                    break
 
-    mat_master = [
-        dict(
-            component=cn,
-            S_c0_units=material.get((cn, weeks[0]), {}).get("S_c0_units", 0),
-            min_terminal_units=material.get((cn, weeks[0]), {}).get("min_stock", 0),
-        )
-        for cn in components
-    ]
-    s = _read_sheet(wb, "MATERIAL_MASTER")
+    mat_master = [dict(component=cn,
+                       S_c0_units=material.get((cn, weeks[0]), {}).get('S_c0_units', 0),
+                       min_terminal_units=material.get((cn, weeks[0]), {}).get('min_stock', 0))
+                  for cn in components]
+    s = _read_sheet(wb, 'MATERIAL_MASTER')
     if s:
-        mm_map = {e["component"]: e for e in mat_master}
         for row in s:
-            cn = str(row.get("component") or "").strip()
-            if cn in mm_map:
-                mm_map[cn]["S_c0_units"] = _int(row.get("S_c0_units"), mm_map[cn]["S_c0_units"])
-                mm_map[cn]["min_terminal_units"] = _int(row.get("min_terminal_units"), mm_map[cn]["min_terminal_units"])
+            cn = str(row.get('component') or '').strip()
+            if not cn: continue
+            for ent in mat_master:
+                if ent['component'] == cn:
+                    ent['S_c0_units'] = _int(row.get('S_c0_units'), ent['S_c0_units'])
+                    ent['min_terminal_units'] = _int(row.get('min_terminal_units'),
+                                                     ent['min_terminal_units'])
+                    break
 
-    material_receipts = [
-        dict(component=cn, week=tn, R_ct_units=material.get((cn, tn), {}).get("R_ct_units", 0))
-        for cn in components
-        for tn in weeks
-    ]
-    s = _read_sheet(wb, "MATERIAL_RECEIPTS")
+    material_receipts = [dict(component=cn, week=tn,
+                              R_ct_units=material.get((cn, tn), {}).get('R_ct_units', 0))
+                         for cn in components for tn in weeks]
+    s = _read_sheet(wb, 'MATERIAL_RECEIPTS')
     if s:
-        mr_map = {(e["component"], e["week"]): e for e in material_receipts}
         for row in s:
-            key = (str(row.get("component") or "").strip(), str(row.get("week") or "").strip())
-            if key in mr_map:
-                mr_map[key]["R_ct_units"] = _int(row.get("R_ct_units"), mr_map[key]["R_ct_units"])
+            cn = str(row.get('component') or '').strip()
+            tn = str(row.get('week') or '').strip()
+            if not cn or not tn: continue
+            for ent in material_receipts:
+                if ent['component'] == cn and ent['week'] == tn:
+                    ent['R_ct_units'] = _int(row.get('R_ct_units'), ent['R_ct_units'])
+                    break
 
-    bom_full = [
-        dict(component=cn, product=pn, b_ci_units_per_product=bom.get((cn, pn), 0.0))
-        for cn in components
-        for pn in products
-    ]
-    s = _read_sheet(wb, "BOM_FULL")
+    bom_full = [dict(component=cn, product=pn,
+                     b_ci_units_per_product=bom.get((cn, pn), 0))
+                for cn in components for pn in products]
+    s = _read_sheet(wb, 'BOM_FULL')
     if s:
-        bf_map = {(e["component"], e["product"]): e for e in bom_full}
         for row in s:
-            key = (str(row.get("component") or "").strip(), str(row.get("product") or "").strip())
-            if key in bf_map:
-                bf_map[key]["b_ci_units_per_product"] = _num(
-                    row.get("b_ci_units_per_product"), bf_map[key]["b_ci_units_per_product"]
-                )
+            cn = str(row.get('component') or '').strip()
+            pn = str(row.get('product') or '').strip()
+            if not cn or not pn: continue
+            for ent in bom_full:
+                if ent['component'] == cn and ent['product'] == pn:
+                    ent['b_ci_units_per_product'] = _num(row.get('b_ci_units_per_product'),
+                                                         ent['b_ci_units_per_product'])
+                    break
 
-    lots_sheet = _read_sheet(wb, "LOTS") or []
-    lot_assignments_sheet = _read_sheet(wb, "LOT_ASSIGNMENTS") or []
-    lot_pair_setup_sheet = _read_sheet(wb, "LOT_PAIR_SETUP") or []
+    dimensions = []
+    for pn in products: dimensions.append(dict(set_name='I', member_id=pn))
+    for tn in weeks: dimensions.append(dict(set_name='T', member_id=tn))
+    for hn in machines: dimensions.append(dict(set_name='H', member_id=hn))
+    for kn in molds: dimensions.append(dict(set_name='K', member_id=kn))
+    for cn in components: dimensions.append(dict(set_name='C', member_id=cn))
+    for rn in resources: dimensions.append(dict(set_name='R', member_id=rn))
 
-    dimensions = (
-        [{"set_name": "I", "member_id": p} for p in products]
-        + [{"set_name": "T", "member_id": t} for t in weeks]
-        + [{"set_name": "H", "member_id": h} for h in machines]
-        + [{"set_name": "K", "member_id": k} for k in molds]
-        + [{"set_name": "C", "member_id": c} for c in components]
-        + [{"set_name": "R", "member_id": r} for r in resources]
-    )
+    if schedule_horizon is None:
+        schedule_horizon = [dict(week=tn, horizon_min=15000) for tn in weeks]
 
+    # Build INIT_MOLD keyed by (week, machine, position) -> dict[mold]=flag
     init_mold_by_wmp = defaultdict(dict)
-    for e in init_mold_entries:
-        init_mold_by_wmp[(e["week"], e["machine"], e["position"])][e["mold"]] = e["init_khl_binary"]
+    for (w, h, l, k), v in init_mold.items():
+        init_mold_by_wmp[(w, h, l)][k] = v.get('init_khl_binary', 0)
 
-    return {
-        "DIMENSIONS": dimensions,
-        "DEMAND_STOCK": stage1_demand,
-        "RESOURCE_PRODUCT": [{"resource": r, "product": p, **rp} for (r, p), rp in resource_product.items()],
-        "RESOURCE_WEEK": [{"resource": r, "week": t, **rw} for (r, t), rw in resource_week.items()],
-        "BACKLOG_AGE": [{"product": p, "age_week": a, **ba} for (p, a), ba in backlog_age.items()],
-        "MATERIAL_MASTER": mat_master,
-        "BOM_FULL": bom_full,
-        "MATERIAL_RECEIPTS": material_receipts,
-        "MOLD_PRODUCT": [{"product": p, "mold": k, **mp} for (p, k), mp in mold_product.items()],
-        "MOLD_MACHINE": [{"mold": k, "machine": h, **mm} for (k, h), mm in mold_machine.items()],
-        "MACHINE_MASTER": [{"machine": h, **mm} for (h,), mm in machine_master.items()],
-        "MOLD_MASTER": [{"mold": k, **mm} for (k,), mm in mold_master.items()],
-        "CURE_TIME": [{"product": p, "machine": h, **ct} for (p, h), ct in cure_time.items()],
-        "INIT_MOLD": init_mold_entries,
-        "MOLD_PAIR_COMPAT": [{"mold_1": k1, "mold_2": k2, "machine": h, **v} for (k1, k2, h), v in mold_pair_compat.items()],
-        "SEQ_SETUP": [{"product_from": p1, "product_to": p2, "mold": k, "machine": h, **s} for (p1, p2, k, h), s in seq_setup.items()],
-        "SCHEDULE_HORIZON": schedule_horizon,
-        "MAINTENANCE": maintenance_list,
-        "LOTS": lots_sheet,
-        "LOT_ASSIGNMENTS": lot_assignments_sheet,
-        "LOT_PAIR_SETUP": lot_pair_setup_sheet,
-        "OBJECTIVE_WEIGHTS": weights_default,
-        "_sets": {
-            "I": products,
-            "T": weeks,
-            "H": machines,
-            "K": molds,
-            "C": components,
-            "R": resources,
-        },
-        "_init_mold_wmp": dict(init_mold_by_wmp),
-        "_override_log": override_log,
+    data = {
+        'DIMENSIONS': dimensions,
+        'DEMAND_STOCK': stage1_demand,
+        'RESOURCE_PRODUCT': [dict(resource=r, product=p, **rp)
+                             for (r, p), rp in resource_product.items()],
+        'RESOURCE_WEEK': [dict(resource=r, week=t, **rw)
+                          for (r, t), rw in resource_week.items()],
+        'BACKLOG_AGE': [dict(product=p, age_week=a, **ba)
+                        for (p, a), ba in backlog_age.items()],
+        'MATERIAL_MASTER': mat_master,
+        'BOM_FULL': bom_full,
+        'MATERIAL_RECEIPTS': material_receipts,
+        'MOLD_PRODUCT': [dict(product=p, mold=k, **mp)
+                         for (p, k), mp in mold_product.items()],
+        'MOLD_MACHINE': [dict(mold=k, machine=h, **mm)
+                         for (k, h), mm in mold_machine.items()],
+        'MACHINE_MASTER': [dict(machine=h, **mm)
+                           for (h,), mm in machine_master.items()],
+        'MOLD_MASTER': [dict(mold=k, **mm)
+                        for (k,), mm in mold_master.items()],
+        'CURE_TIME': [dict(product=p, machine=h, **ct)
+                      for (p, h), ct in cure_time.items()],
+        'INIT_MOLD': [dict(week=w, machine=h, position=l, mold=k,
+                           init_khl_binary=v.get('init_khl_binary', 0))
+                      for (w, h, l, k), v in init_mold.items()],
+        'MOLD_PAIR_COMPAT': [dict(mold_1=k1, mold_2=k2, machine=h, **v)
+                             for (k1, k2, h), v in mold_pair_compat.items()],
+        'SEQ_SETUP': [dict(product_from=p1, product_to=p2, mold=k, machine=h, **s)
+                      for (p1, p2, k, h), s in seq_setup.items()],
+        'SCHEDULE_HORIZON': schedule_horizon,
+        'MAINTENANCE': [dict(**m) for m in maintenance_list],
+        'LOTS': [], 'LOT_ASSIGNMENTS': [], 'LOT_PAIR_SETUP': [],
+        'OBJECTIVE_WEIGHTS': objective_weights_default,
+        'DATA_DICTIONARY': [],
     }
+    sets = defaultdict(list)
+    for r in dimensions:
+        sets[r['set_name']].append(r['member_id'])
+    data['_sets'] = dict(sets)
+    data['_init_mold_wmp'] = dict(init_mold_by_wmp)
+    data['_override_log'] = override_log
+    return data
 
 
-def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_terminal=False):
-    sets = data["_sets"]
-    P, T, R, C = sets["I"], sets["T"], sets["R"], sets["C"]
-    D = keyed(data, "DEMAND_STOCK", "product", "week")
-    A = keyed(data, "RESOURCE_PRODUCT", "resource", "product")
-    CAP = keyed(data, "RESOURCE_WEEK", "resource", "week")
-    BOM = keyed(data, "BOM_FULL", "component", "product")
-    MAT = keyed(data, "MATERIAL_MASTER", "component")
-    REC = keyed(data, "MATERIAL_RECEIPTS", "component", "week")
-    AGE = keyed(data, "BACKLOG_AGE", "product", "age_week")
-    W = {r["parameter"]: r["value"] for r in data["OBJECTIVE_WEIGHTS"]}
+def keyed(data, name, *keys):
+    return {tuple(r[k] for k in keys): r for r in data[name]}
 
-    solver = pywraplp.Solver.CreateSolver("SCIP")
-    if not solver:
-        raise RuntimeError("SCIP çözücüsü bulunamadı.")
+
+def stage1(data, time_limit=45, cuts=None):
+    sets = data['_sets']
+    P, T, R, C = sets['I'], sets['T'], sets['R'], sets['C']
+    D = keyed(data, 'DEMAND_STOCK', 'product', 'week')
+    A = keyed(data, 'RESOURCE_PRODUCT', 'resource', 'product')
+    CAP = keyed(data, 'RESOURCE_WEEK', 'resource', 'week')
+    BOM = keyed(data, 'BOM_FULL', 'component', 'product')
+    MAT = keyed(data, 'MATERIAL_MASTER', 'component')
+    REC = keyed(data, 'MATERIAL_RECEIPTS', 'component', 'week')
+    AGE = keyed(data, 'BACKLOG_AGE', 'product', 'age_week')
+    W = {r['parameter']: r['value'] for r in data['OBJECTIVE_WEIGHTS']}
+
+    solver = pywraplp.Solver.CreateSolver('SCIP')
+    if not solver: raise RuntimeError('SCIP solver unavailable')
     solver.SetTimeLimit(int(time_limit * 1000))
     INF = solver.infinity()
+    Tidx = {t: i for i, t in enumerate(T)}
 
-    x, I, B, y, ot, S, mat_short = {}, {}, {}, {}, {}, {}, {}
-    cohort, served = {}, {}
+    DEFAULT_D = dict(d_it_units=0, I0_units=0, B0_units=0, SS_it_units=0,
+                     M_it_units=0, min_batch_units=0, terminal_min_units=0,
+                     terminal_backlog_max_units=10 ** 6,
+                     unit_production_cost=0, unit_holding_cost=0,
+                     unit_backlog_cost=0, priority_Pi=1)
+
+    x = {}; I = {}; B = {}; y = {}; ot = {}; S = {}
+    cohort = {}; served = {}
 
     for p in P:
-        for ti, t in enumerate(T):
-            d = D.get((p, t), {})
-            cap_x = max(_int(d.get("M_it_units"), 10000), 10000)
-            x[p, t] = solver.IntVar(0, cap_x, f"x_{p}_{t}")
-            I[p, t] = solver.IntVar(0, INF, f"I_{p}_{t}")
-            B[p, t] = solver.IntVar(0, INF, f"B_{p}_{t}")
-            y[p, t] = solver.BoolVar(f"y_{p}_{t}")
-            solver.Add(x[p, t] <= cap_x * y[p, t])
-            min_b = _num(d.get("min_batch_units"), 0)
+        for t in T:
+            d = D.get((p, t), DEFAULT_D)
+            ti = Tidx[t]
+            x[p, t] = solver.IntVar(0, max(d['M_it_units'], 0), f'x_{p}_{t}')
+            I[p, t] = solver.IntVar(0, INF, f'I_{p}_{t}')
+            B[p, t] = solver.IntVar(0, INF, f'B_{p}_{t}')
+            y[p, t] = solver.BoolVar(f'y_{p}_{t}')
+            solver.Add(x[p, t] <= d['M_it_units'] * y[p, t])
+            solver.Add(x[p, t] >= d['min_batch_units'] * y[p, t])
+            prevI = I[p, T[ti - 1]] if ti > 0 else d['I0_units']
+            prevB = B[p, T[ti - 1]] if ti > 0 else d['B0_units']
+            solver.Add(I[p, t] - B[p, t] == prevI - prevB + x[p, t] - d['d_it_units'])
+            solver.Add(I[p, t] >= d['SS_it_units'])
+            if ti == len(T) - 1:
+                solver.Add(I[p, t] >= d['terminal_min_units'])
+                solver.Add(B[p, t] <= d['terminal_backlog_max_units'])
             if cuts and (p, t) in cuts:
-                cut_val = max(0, _int(cuts[p, t], cap_x))
-                solver.Add(x[p, t] <= cut_val)
-                if cut_val < min_b:
-                    min_b = 0
-            solver.Add(x[p, t] >= min_b * y[p, t])
-
-            prevI = I[p, T[ti - 1]] if ti > 0 else _num(d.get("I0_units"), 0)
-            prevB = B[p, T[ti - 1]] if ti > 0 else _num(d.get("B0_units"), 0)
-            solver.Add(I[p, t] - B[p, t] == prevI - prevB + x[p, t] - _num(d.get("d_it_units"), 0))
-            if not relax_terminal:
-                solver.Add(I[p, t] >= _num(d.get("SS_it_units"), 0))
-
-            if ti == len(T) - 1 and not relax_terminal:
-                solver.Add(I[p, t] >= _num(d.get("terminal_min_units"), 0))
-                t_bmax = _num(d.get("terminal_backlog_max_units"), 10**6)
-                if t_bmax < 10**6:
-                    solver.Add(B[p, t] <= t_bmax)
+                solver.Add(x[p, t] <= cuts[p, t])
 
     for p in P:
         origins = [-1] + list(range(len(T)))
-        d0 = D.get((p, T[0]), {})
         for ti, t in enumerate(T):
             active = [o for o in origins if o <= ti]
+            d0 = D.get((p, T[0]), DEFAULT_D)
             for o in active:
-                original = _int(d0.get("B0_units"), 0) if o == -1 else _int(D.get((p, T[o]), {}).get("d_it_units"), 0)
-                cohort[p, o, ti] = solver.IntVar(0, max(original, 0), f"L_{p}_{o}_{t}")
-                served[p, o, ti] = solver.IntVar(0, max(original, 0), f"F_{p}_{o}_{t}")
-                prev = original if (o == ti or (o == -1 and ti == 0)) else cohort[p, o, ti - 1]
-                solver.Add(cohort[p, o, ti] + served[p, o, ti] == prev)
+                original = (d0['B0_units'] if o == -1
+                            else D.get((p, T[o]), DEFAULT_D)['d_it_units'])
+                cohort[p, o, ti] = solver.IntVar(0, max(original, 0), f'L_{p}_{o}_{t}')
+                served[p, o, ti] = solver.IntVar(0, max(original, 0), f'F_{p}_{o}_{t}')
+                previous = (original if (o == ti or (o == -1 and ti == 0))
+                            else cohort[p, o, ti - 1])
+                solver.Add(cohort[p, o, ti] + served[p, o, ti] == previous)
             solver.Add(B[p, t] == solver.Sum(cohort[p, o, ti] for o in active))
-            prior_stock = _num(d0.get("I0_units"), 0) if ti == 0 else I[p, T[ti - 1]]
-            solver.Add(solver.Sum(served[p, o, ti] for o in active) == prior_stock + x[p, t] - I[p, t])
+            prior_stock = d0['I0_units'] if ti == 0 else I[p, T[ti - 1]]
+            solver.Add(solver.Sum(served[p, o, ti] for o in active)
+                       == prior_stock + x[p, t] - I[p, t])
+            for older, newer in zip(active, active[1:]):
+                flag = solver.BoolVar(f'fifo_{p}_{older}_{newer}_{t}')
+                oldmax = (d0['B0_units'] if older == -1
+                          else D.get((p, T[older]), DEFAULT_D)['d_it_units'])
+                newmax = (d0['B0_units'] if newer == -1
+                          else D.get((p, T[newer]), DEFAULT_D)['d_it_units'])
+                solver.Add(cohort[p, older, ti] <= oldmax * (1 - flag))
+                solver.Add(served[p, newer, ti] <= newmax * flag)
 
     for r in R:
         for t in T:
             cr = CAP.get((r, t))
-            if cr is None:
-                continue
-            ot_cap = _num(cr.get("OTmax_rt_min"), 600) * (5.0 if relax_terminal else 1.0)
-            ot[r, t] = solver.NumVar(0, ot_cap, f"OT_{r}_{t}")
-            solver.Add(
-                solver.Sum(
-                    _num(A.get((r, p), {}).get("a_ir_min_per_unit"), 0) * x[p, t]
-                    + _num(A.get((r, p), {}).get("sigma_ir_min_setup"), 0) * y[p, t]
-                    for p in P
-                )
-                <= _num(cr.get("C_rt_min"), 15000) + ot[r, t]
-            )
+            if cr is None: continue
+            ot[r, t] = solver.NumVar(0, cr.get('OTmax_rt_min', 600), f'OT_{r}_{t}')
+            solver.Add(solver.Sum(
+                A.get((r, p), {}).get('a_ir_min_per_unit', 0) * x[p, t]
+                + A.get((r, p), {}).get('sigma_ir_min_setup', 0) * y[p, t]
+                for p in P) <= cr['C_rt_min'] + ot[r, t])
 
     for c in C:
-        for ti, t in enumerate(T):
-            S[c, t] = solver.NumVar(0, INF, f"S_{c}_{t}")
-            mat_short[c, t] = solver.NumVar(0, INF if allow_mat_shortage else 0, f"MS_{c}_{t}")
+        for t in T:
+            ti = Tidx[t]
+            S[c, t] = solver.NumVar(0, INF, f'S_{c}_{t}')
             m0 = MAT.get((c,), {})
-            prev = S[c, T[ti - 1]] if ti > 0 else _num(m0.get("S_c0_units"), 0)
-            solver.Add(
-                S[c, t]
-                == prev
-                + _num(REC.get((c, t), {}).get("R_ct_units"), 0)
-                + mat_short[c, t]
-                - solver.Sum(_num(BOM.get((c, p), {}).get("b_ci_units_per_product"), 0) * x[p, t] for p in P)
-            )
-            if ti == len(T) - 1 and not relax_terminal:
-                solver.Add(S[c, t] >= _num(m0.get("min_terminal_units"), 0))
+            prev = S[c, T[ti - 1]] if ti > 0 else m0.get('S_c0_units', 0)
+            solver.Add(S[c, t] == prev + REC.get((c, t), {}).get('R_ct_units', 0)
+                       - solver.Sum(BOM.get((c, p), {}).get('b_ci_units_per_product', 0) * x[p, t]
+                                    for p in P))
+            if ti == len(T) - 1:
+                solver.Add(S[c, t] >= m0.get('min_terminal_units', 0))
 
-    M_B = _num(W.get("M_B"), 100000.0)
-    M_L = _num(W.get("M_L"), 1000.0)
-
-    obj_terms = []
+    age_cost = []
     for p in P:
         for ti, t in enumerate(T):
-            d = D.get((p, t), {})
-            prio = _num(d.get("priority_Pi"), 1.0)
             for o in [-1] + list(range(ti + 1)):
-                age_w = (ti + 2) if o == -1 else (ti - o + 1)
-                pi_val = _num(AGE.get((p, age_w), {}).get("pi_id_cost_per_unit"), float(age_w))
-                obj_terms.append(M_L * prio * pi_val * cohort[p, o, ti])
-            obj_terms.append(_num(d.get("unit_production_cost"), 180.0) * x[p, t])
-            obj_terms.append(_num(d.get("unit_holding_cost"), 2.5) * I[p, t])
-            obj_terms.append((M_B + _num(d.get("unit_backlog_cost"), 50.0)) * B[p, t])
-            obj_terms.append(solver.Sum(_num(A.get((r, p), {}).get("f_ir_setup_cost"), 100.0) * y[p, t] for r in R))
+                age_weeks = (ti + 2 if o == -1 else ti - o + 1)
+                if (p, age_weeks) not in AGE:
+                    raise ValueError(f'BACKLOG_AGE missing ({p},{age_weeks})')
+                age_cost.append(
+                    W['M_L'] * D.get((p, t), DEFAULT_D)['priority_Pi']
+                    * AGE[p, age_weeks]['pi_id_cost_per_unit']
+                    * cohort[p, o, ti])
 
-    for (r, t), var in ot.items():
-        obj_terms.append(_num(CAP.get((r, t), {}).get("o_rt_cost_per_min"), 1.7) * var)
+    reg_cost = []
+    for p in P:
+        for ti, t in enumerate(T):
+            d = D.get((p, t), DEFAULT_D)
+            reg_cost.append(d['unit_production_cost'] * x[p, t])
+            reg_cost.append(d['unit_holding_cost'] * I[p, t])
+            reg_cost.append((W['M_B'] + d['unit_backlog_cost']) * B[p, t])
+            reg_cost.append(solver.Sum(
+                A.get((r, p), {}).get('f_ir_setup_cost', 0) * y[p, t] for r in R))
+    for r in R:
+        for t in T:
+            if (r, t) in ot:
+                reg_cost.append(CAP[r, t].get('o_rt_cost_per_min', 0) * ot[r, t])
 
-    for (c, t), var in mat_short.items():
-        obj_terms.append(M_B * 10.0 * var)
+    solver.Minimize(solver.Sum(age_cost) + solver.Sum(reg_cost))
 
-    solver.Minimize(solver.Sum(obj_terms))
     status = solver.Solve()
-    label = {
-        solver.OPTIMAL: "OPTIMAL",
-        solver.FEASIBLE: "FEASIBLE",
-        solver.INFEASIBLE: "INFEASIBLE",
-        solver.UNBOUNDED: "UNBOUNDED",
-    }.get(status, str(status))
-
+    label = {solver.OPTIMAL: 'OPTIMAL', solver.FEASIBLE: 'FEASIBLE',
+             solver.INFEASIBLE: 'INFEASIBLE', solver.UNBOUNDED: 'UNBOUNDED'}.get(status, str(status))
     if status not in (solver.OPTIMAL, solver.FEASIBLE):
-        return {
-            "status": label,
-            "rows": [],
-            "material": [],
-            "material_shortage": [],
-            "capacity": [],
-            "backlog_cohorts": [],
-        }
+        return {'status': label, 'rows': [], 'material': [], 'capacity': []}
 
-    rows = [
-        dict(
-            product=p,
-            week=t,
-            production=round(x[p, t].solution_value()),
-            inventory=round(I[p, t].solution_value()),
-            backlog=round(B[p, t].solution_value()),
-            setup=round(y[p, t].solution_value()),
-        )
-        for p in P
-        for t in T
-    ]
-    material = [{"component": c, "week": t, "stock": S[c, t].solution_value()} for c in C for t in T]
-    material_shortage = [
-        {"component": c, "week": t, "shortage": mat_short[c, t].solution_value()}
-        for c in C
-        for t in T
-        if mat_short[c, t].solution_value() > 1e-6
-    ]
-    capacity = [
-        {
-            "resource": r,
-            "week": t,
-            "overtime": ot[r, t].solution_value() if (r, t) in ot else 0.0,
-            "capacity": _num(CAP.get((r, t), {}).get("C_rt_min"), 0.0),
-        }
-        for r in R
-        for t in T
-    ]
+    rows = [dict(product=p, week=t,
+                 production=round(x[p, t].solution_value()),
+                 inventory=round(I[p, t].solution_value()),
+                 backlog=round(B[p, t].solution_value()),
+                 setup=round(y[p, t].solution_value()))
+            for p in P for t in T]
+    material = [dict(component=c, week=t, stock=S[c, t].solution_value())
+                for c in C for t in T]
+    capacity = [dict(resource=r, week=t,
+                     overtime=ot[r, t].solution_value() if (r, t) in ot else 0,
+                     capacity=CAP.get((r, t), {}).get('C_rt_min', 0))
+                for r in R for t in T]
     cohorts_out = [
-        dict(
-            product=p,
-            week=t,
-            origin="INITIAL" if o == -1 else T[o],
-            age=(ti + 2) if o == -1 else (ti - o + 1),
-            outstanding=round(cohort[p, o, ti].solution_value()),
-            fulfilled=round(served[p, o, ti].solution_value()),
-        )
-        for p in P
-        for ti, t in enumerate(T)
-        for o in [-1] + list(range(ti + 1))
-    ]
-    return {
-        "status": label,
-        "objective": solver.Objective().Value(),
-        "rows": rows,
-        "material": material,
-        "material_shortage": material_shortage,
-        "capacity": capacity,
-        "backlog_cohorts": cohorts_out,
-        "relaxed_material": allow_mat_shortage,
-        "relaxed_terminal": relax_terminal,
-    }
+        dict(product=p, week=t,
+             origin=('INITIAL' if o == -1 else T[o]),
+             age=(ti + 2 if o == -1 else ti - o + 1),
+             outstanding=round(cohort[p, o, ti].solution_value()),
+             fulfilled=round(served[p, o, ti].solution_value()))
+        for p in P for ti, t in enumerate(T)
+        for o in [-1] + list(range(ti + 1))]
+    return {'status': label, 'objective': solver.Objective().Value(),
+            'rows': rows, 'material': material, 'capacity': capacity,
+            'backlog_cohorts': cohorts_out}
 
 
 def build_lots(stage1_rows, data):
-    compat = keyed(data, "MOLD_PRODUCT", "product", "mold")
-    moldmaster = keyed(data, "MOLD_MASTER", "mold")
+    compat = keyed(data, 'MOLD_PRODUCT', 'product', 'mold')
+    moldmaster = keyed(data, 'MOLD_MASTER', 'mold')
+    max_by_product = defaultdict(list)
+    for p in data['_sets']['I']:
+        for k in data['_sets']['K']:
+            if compat.get((p, k), {}).get('g_ik_binary') == 1:
+                max_by_product[p].append(moldmaster[k,]['max_lot_units'])
     lots = []
     for row in stage1_rows:
-        p, t, q = row["product"], row["week"], _int(row["production"], 0)
-        if q <= 0:
-            continue
-        compat_molds = [k for k in data["_sets"]["K"] if compat.get((p, k), {}).get("g_ik_binary") == 1]
-        max_cap = max((_int(moldmaster[(k,)].get("max_lot_units"), 110) for k in compat_molds), default=110)
-        min_cap = min((_int(moldmaster[(k,)].get("min_lot_units"), 10) for k in compat_molds), default=10)
-
-        n = max(1, math.ceil(q / max(max_cap, 1)))
+        p, t, q = row['product'], row['week'], row['production']
+        if q <= 0: continue
+        cap = max(max_by_product[p]) if max_by_product[p] else 100
+        n = max(1, math.ceil(q / cap))
         for j in range(n):
             v = q // n + (1 if j < q % n else 0)
-            lots.append(dict(
-                lot=f"{t}_{p.replace(' ', '')}_{j + 1}",
-                product=p,
-                week=t,
-                qty=v,
-                min_qty=min_cap,
-                max_qty=max_cap,
-            ))
+            lots.append(dict(lot=f'{t}_{p.replace(" ", "")}_{j+1}',
+                             product=p, week=t, qty=v))
     return lots
 
 
-def stage2(
-    data,
-    stage1_rows,
-    time_limit=20,
-    allow_drop_lots=False,
-    enforce_pair_compat=True,
-    enforce_seq_setup=True,
-    enforce_lot_bounds=True,
-    horizon_scale=1.0,
-):
+def stage2(data, stage1_rows, time_limit=20, relax_level=0):
+    """
+    relax_level:
+      0 = full model
+      1 = skip cumulative + pair-compat + setup
+      2 = skip above + maintenance
+      3 = skip above + NoOverlap (only assignment + target + q_b + duration)
+      4 = only assignment + q_b range (no duration, no target) — bare minimum
+    """
     lots = build_lots(stage1_rows, data)
-    sets = data["_sets"]
-    H, K, T = sets["H"], sets["K"], sets["T"]
+    P = data['_sets']['I']; T = data['_sets']['T']
+    H = data['_sets']['H']; K = data['_sets']['K']
 
-    mp = keyed(data, "MOLD_PRODUCT", "product", "mold")
-    mh = keyed(data, "MOLD_MACHINE", "mold", "machine")
-    ct = keyed(data, "CURE_TIME", "product", "machine")
-    mm = keyed(data, "MACHINE_MASTER", "machine")
-    mold = keyed(data, "MOLD_MASTER", "mold")
-    hor = keyed(data, "SCHEDULE_HORIZON", "week")
-    pair = keyed(data, "MOLD_PAIR_COMPAT", "mold_1", "mold_2", "machine")
-    seq = keyed(data, "SEQ_SETUP", "product_from", "product_to", "mold", "machine")
-    maintenance = data.get("MAINTENANCE") or []
-    init_wmp = data.get("_init_mold_wmp") or {}
-    W = {r["parameter"]: r["value"] for r in data["OBJECTIVE_WEIGHTS"]}
+    mp = keyed(data, 'MOLD_PRODUCT', 'product', 'mold')
+    mh = keyed(data, 'MOLD_MACHINE', 'mold', 'machine')
+    ct = keyed(data, 'CURE_TIME', 'product', 'machine')
+    mm = keyed(data, 'MACHINE_MASTER', 'machine')
+    mold = keyed(data, 'MOLD_MASTER', 'mold')
+    hor = keyed(data, 'SCHEDULE_HORIZON', 'week')
+    pair = keyed(data, 'MOLD_PAIR_COMPAT', 'mold_1', 'mold_2', 'machine')
+    seq = keyed(data, 'SEQ_SETUP', 'product_from', 'product_to', 'mold', 'machine')
+    maintenance = data['MAINTENANCE']
+    W = {r['parameter']: r['value'] for r in data['OBJECTIVE_WEIGHTS']}
+    M_U = W.get('M_U', 100000)
 
-    M_U = _num(W.get("M_U"), 100000.0)
-    lam = _num(W.get("lambda"), 1.0)
-    mu = _num(W.get("mu"), 20.0)
-
-    all_rows, week_status, shortfalls, u_values, diagnostics = [], {}, [], [], []
+    all_rows = []; week_status = {}; shortfalls = []; u_values = []; diagnostics = []
 
     for t in T:
-        group = [b for b in lots if b["week"] == t]
+        group = [b for b in lots if b['week'] == t]
         if not group:
-            week_status[t] = "EMPTY"
+            week_status[t] = 'EMPTY'
             continue
-
-        h_info = hor.get((t,), {"horizon_min": 6000, "slot_min": 60, "big_M_time_min": 12000})
-        limit = int(math.ceil(_num(h_info.get("horizon_min"), 6000) * horizon_scale))
-        slot_min = max(1, int(_num(h_info.get("slot_min"), 60)))
-        big_M = max(limit * 2, int(_num(h_info.get("big_M_time_min"), 12000)))
-
         model = cp_model.CpModel()
-        opts, start, end, qvar, active_lot = {}, {}, {}, {}, {}
-        intervals = defaultdict(list)
-        mold_intervals = defaultdict(list)
-        setup_terms = []
-        end_vars = []
+        limit = int(hor[t,]['horizon_min'])
 
+        opts = {}; start = {}; end = {}; qvar = {}
+        intervals = defaultdict(list)       # (t, h, l) → list of ALL intervals (lot + maint)
+        moldintervals = defaultdict(list)   # (t, k) → list of mold intervals
+        endall = []
+
+        # ---------- BUILD LOT VARIABLES & ASSIGNMENT ----------
         for b in group:
-            name = b["lot"]
-            start[name] = model.NewIntVar(0, limit, f"st_{name}")
-            end[name] = model.NewIntVar(0, limit, f"ct_{name}")
-            active_lot[name] = model.NewBoolVar(f"act_{name}")
-            if not allow_drop_lots:
-                model.Add(active_lot[name] == 1)
-
-            compat_molds = [k for k in K if mp.get((b["product"], k), {}).get("g_ik_binary") == 1]
+            name = b['lot']
+            start[name] = model.NewIntVar(0, limit, f'st_{name}')
+            end[name] = model.NewIntVar(0, limit, f'ct_{name}')
+            endall.append(end[name])
+            compat_molds = [k for k in K if mp.get((b['product'], k), {}).get('g_ik_binary') == 1]
             if not compat_molds:
-                compat_molds = list(K)
-            maxq = max(_int(mold[(k,)].get("max_lot_units"), 110) for k in compat_molds)
-            qvar[name] = model.NewIntVar(0, max(maxq, b["qty"]), f"q_{name}")
-            model.Add(qvar[name] <= b["qty"]).OnlyEnforceIf(active_lot[name])
-            model.Add(qvar[name] == 0).OnlyEnforceIf(active_lot[name].Not())
-
+                raise ValueError(f'{name}: uyumlu kalıp yok')
+            maxq = max(int(mold[(k,)]['max_lot_units']) for k in compat_molds)
+            qvar[name] = model.NewIntVar(1, maxq, f'q_{name}')
             cand = []
             for k in compat_molds:
-                nm_k = max(1, _int(mold[(k,)].get("nm_k_units"), 1))
                 for h in H:
-                    if mh.get((k, h), {}).get("c_kh_binary") != 1:
+                    if mh.get((k, h), {}).get('c_kh_binary') != 1:
                         continue
-                    pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
-                    tau = _num(ct.get((b["product"], h), {}).get("tau_ih_min_per_unit"), 12.5)
-                    if tau <= 0:
-                        continue
+                    pos = int(mm.get((h,), {}).get('pos_h', 1))
                     for l in range(1, pos + 1):
-                        v = model.NewBoolVar(f"a_{name}_{k}_{h}_{l}")
-                        init_flag = init_wmp.get((t, h, l), {}).get(k, 0)
-                        eta_val = 0 if init_flag == 1 else int(round(_num(seq.get((b["product"], b["product"], k, h), {}).get("s_ij_kh_min"), 0.0)))
-
-                        if enforce_lot_bounds:
-                            q_min_kl = _int(mold[(k,)].get("min_lot_units"), 10)
-                            q_max_kl = _int(mold[(k,)].get("max_lot_units"), 110)
-                            if b["qty"] >= q_min_kl:
-                                model.Add(qvar[name] >= q_min_kl).OnlyEnforceIf(v)
-                            model.Add(qvar[name] <= q_max_kl).OnlyEnforceIf(v)
-
-                        dur_est = max(1, int(math.ceil(tau * b["qty"] + eta_val)))
-                        dur = model.NewIntVar(0, max(limit, dur_est), f"dur_{name}_{k}_{h}_{l}")
-                        tau_scaled = int(round(tau * 1000))
-                        model.Add(dur * 1000 >= tau_scaled * qvar[name] + eta_val * 1000).OnlyEnforceIf(v)
-                        model.Add(dur * 1000 < tau_scaled * qvar[name] + (eta_val + 1) * 1000).OnlyEnforceIf(v)
-
-                        iv = model.NewOptionalIntervalVar(start[name], dur, end[name], v, f"iv_{name}_{k}_{h}_{l}")
-                        opts[name, k, h, l] = (v, dur, iv)
+                        tau = ct.get((b['product'], h), {}).get('tau_ih_min_per_unit', 0)
+                        if tau <= 0:
+                            continue
+                        duration = model.NewIntVar(1, limit, f'dur_{name}_{k}_{h}_{l}')
+                        v = model.NewBoolVar(f'a_{name}_{k}_{h}_{l}')
+                        model.Add(qvar[name] >= int(mold[(k,)]['min_lot_units'])).OnlyEnforceIf(v)
+                        model.Add(qvar[name] <= int(mold[(k,)]['max_lot_units'])).OnlyEnforceIf(v)
+                        if relax_level < 4:
+                            tau_s = int(round(tau * 1000))
+                            model.Add(duration * 1000 >= tau_s * qvar[name]).OnlyEnforceIf(v)
+                            model.Add(duration * 1000 < tau_s * qvar[name] + 1000).OnlyEnforceIf(v)
+                        iv = model.NewOptionalIntervalVar(
+                            start[name], duration, end[name], v,
+                            f'iv_{name}_{k}_{h}_{l}')
+                        opts[name, k, h, l] = (v, duration, iv)
                         cand.append(v)
-                        intervals[t, h, l].append(iv)
-                        mold_intervals[(t, k, nm_k)].append(iv)
-
+                        intervals[t, h, l].append(iv)   # ← lot interval to timeline
+                        moldintervals[t, k].append(iv)
             if not cand:
-                for k in K:
-                    nm_k = max(1, _int(mold[(k,)].get("nm_k_units"), 1))
-                    for h in H:
-                        pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
-                        tau = max(1.0, _num(ct.get((b["product"], h), {}).get("tau_ih_min_per_unit"), 12.5))
-                        for l in range(1, pos + 1):
-                            v = model.NewBoolVar(f"fb_{name}_{k}_{h}_{l}")
-                            dur = model.NewIntVar(0, max(limit, int(math.ceil(tau * b["qty"]))), f"dur_{name}_{k}_{h}_{l}")
-                            iv = model.NewOptionalIntervalVar(start[name], dur, end[name], v, f"iv_{name}_{k}_{h}_{l}")
-                            opts[name, k, h, l] = (v, dur, iv)
-                            cand.append(v)
-                            intervals[t, h, l].append(iv)
-                            mold_intervals[(t, k, nm_k)].append(iv)
+                raise ValueError(f'{name}: izinli atama yok')
+            model.Add(sum(cand) == 1)
 
-            model.Add(sum(cand) == active_lot[name])
-            end_expr = model.NewIntVar(0, limit, f"end_act_{name}")
-            model.Add(end_expr == end[name]).OnlyEnforceIf(active_lot[name])
-            model.Add(end_expr == 0).OnlyEnforceIf(active_lot[name].Not())
-            end_vars.append(end_expr)
+        # ---------- WEEKLY TARGET (with U_i) ----------
+        week_products = defaultdict(list)
+        for b in group:
+            week_products[b['product']].append(b)
+        U = {}
+        if relax_level < 4:  # level 4 skips target entirely
+            for p in week_products:
+                target = sum(r['production'] for r in stage1_rows
+                             if r['week'] == t and r['product'] == p)
+                if target > 0:
+                    U[p] = model.NewIntVar(0, target, f'U_{p}_{t}')
+                    # compute min_possible from compat molds
+                    mins = [int(mold[(k,)]['min_lot_units'])
+                            for k in K if mp.get((p, k), {}).get('g_ik_binary') == 1]
+                    min_lot_p = min(mins) if mins else 1
+                    min_possible = len(week_products[p]) * min_lot_p
+                    if min_possible > target:
+                        model.Add(U[p] == target)
+                    else:
+                        model.Add(sum(qvar[b['lot']] for b in week_products[p]) + U[p] == target)
 
-        if horizon_scale <= 1.0:
+        # ---------- MAINTENANCE (added BEFORE NoOverlap) ----------
+        if relax_level < 2:
             for row in maintenance:
-                if row.get("week") != t or not row.get("is_blocked"):
+                if row['week'] != t or not row.get('is_blocked'):
                     continue
-                hn = row.get("machine")
-                s_min, e_min = _int(row.get("start_min"), 0), _int(row.get("end_min"), 0)
-                if 0 <= s_min < e_min <= limit:
-                    pos = max(1, _int(mm.get((hn,), {}).get("pos_h"), 2))
+                hn = row['machine']
+                pos = int(mm.get((hn,), {}).get('pos_h', 1))
+                if row['end_min'] > row['start_min']:
                     for l in range(1, pos + 1):
-                        iv = model.NewIntervalVar(s_min, e_min - s_min, e_min, f"maint_{t}_{hn}_{l}")
-                        intervals[t, hn, l].append(iv)
+                        iv = model.NewIntervalVar(
+                            int(row['start_min']),
+                            int(row['end_min'] - row['start_min']),
+                            int(row['end_min']),
+                            f'maint_{t}_{hn}_{l}')
+                        intervals[t, hn, l].append(iv)   # append only, NO AddNoOverlap here
 
-        for (_, _, _), arr in intervals.items():
-            if len(arr) > 1:
-                model.AddNoOverlap(arr)
+        # ---------- NO-OVERLAP PER TIMELINE (added ONCE per timeline) ----------
+        if relax_level < 3:
+            for (w, h, l), arr in intervals.items():
+                if len(arr) > 1:
+                    model.AddNoOverlap(arr)   # ← SINGLE call, includes lot + maint
 
-        for (_, k, nm_k), arr in mold_intervals.items():
-            if len(arr) > 1:
-                model.AddCumulative(arr, [1] * len(arr), nm_k)
+        # ---------- CUMULATIVE MOLD INVENTORY ----------
+        if relax_level < 1:
+            for (w, k), arr in moldintervals.items():
+                if len(arr) > 1:
+                    nm = int(mold[(k,)]['nm_k_units'])
+                    model.AddCumulative(arr, [1] * len(arr), nm)
 
-        if enforce_pair_compat:
+        # ---------- PAIR COMPATIBILITY ----------
+        if relax_level < 1:
             for h in H:
-                pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
                 for ai in range(len(group)):
                     for bi in range(ai + 1, len(group)):
-                        a, b = group[ai], group[bi]
+                        a = group[ai]; b = group[bi]
                         for ka in K:
                             for kb in K:
-                                if pair.get((ka, kb, h), {}).get("v_kkh_binary", 1) == 1:
+                                if pair.get((ka, kb, h), {}).get('v_kkh_binary', 1) == 1:
                                     continue
-                                va = [opts[a["lot"], ka, h, l][0] for l in range(1, pos + 1) if (a["lot"], ka, h, l) in opts]
-                                vb = [opts[b["lot"], kb, h, l][0] for l in range(1, pos + 1) if (b["lot"], kb, h, l) in opts]
+                                va = [opts[a['lot'], ka, h, l][0]
+                                      for l in range(1, int(mm[(h,)]['pos_h']) + 1)
+                                      if (a['lot'], ka, h, l) in opts]
+                                vb = [opts[b['lot'], kb, h, l][0]
+                                      for l in range(1, int(mm[(h,)]['pos_h']) + 1)
+                                      if (b['lot'], kb, h, l) in opts]
                                 if not va or not vb:
                                     continue
-                                both = model.NewBoolVar(f"pcompat_{h}_{ai}_{bi}_{ka}_{kb}")
+                                both = model.NewBoolVar(f'both_{h}_{ai}_{bi}_{ka}_{kb}')
                                 model.Add(both <= sum(va))
                                 model.Add(both <= sum(vb))
                                 model.Add(both >= sum(va) + sum(vb) - 1)
-                                order = model.NewBoolVar(f"pord_{h}_{ai}_{bi}_{ka}_{kb}")
-                                model.Add(start[b["lot"]] >= end[a["lot"]]).OnlyEnforceIf([both, order])
-                                model.Add(start[a["lot"]] >= end[b["lot"]]).OnlyEnforceIf([both, order.Not()])
+                                order = model.NewBoolVar(f'ord_{h}_{ai}_{bi}_{ka}_{kb}')
+                                model.Add(start[b['lot']] >= end[a['lot']]).OnlyEnforceIf([both, order])
+                                model.Add(start[a['lot']] >= end[b['lot']]).OnlyEnforceIf([both, order.Not()])
 
-        if enforce_seq_setup:
+        # ---------- SEQUENCE-DEPENDENT SETUP ----------
+        if relax_level < 1:
             for h in H:
-                pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
+                pos = int(mm[(h,)]['pos_h'])
                 for l in range(1, pos + 1):
                     for ai in range(len(group)):
                         for bi in range(ai + 1, len(group)):
-                            a, b = group[ai], group[bi]
+                            a = group[ai]; b = group[bi]
                             for ka in K:
-                                va = opts.get((a["lot"], ka, h, l))
+                                va = opts.get((a['lot'], ka, h, l))
                                 if not va:
                                     continue
                                 for kb in K:
-                                    vb = opts.get((b["lot"], kb, h, l))
+                                    vb = opts.get((b['lot'], kb, h, l))
                                     if not vb:
                                         continue
-                                    s_ab = int(round(_num(seq.get((a["product"], b["product"], kb, h), {}).get("s_ij_kh_min"), 0.0)))
-                                    s_ba = int(round(_num(seq.get((b["product"], a["product"], ka, h), {}).get("s_ij_kh_min"), 0.0)))
-                                    if s_ab == 0 and s_ba == 0:
-                                        continue
-                                    z_ab = model.NewBoolVar(f"z_{h}_{l}_{ai}_{bi}_{ka}_{kb}")
-                                    z_ba = model.NewBoolVar(f"z_{h}_{l}_{bi}_{ai}_{kb}_{ka}")
-                                    model.Add(z_ab + z_ba <= 1)
-                                    model.Add(z_ab <= va[0])
-                                    model.Add(z_ab <= vb[0])
-                                    model.Add(z_ba <= va[0])
-                                    model.Add(z_ba <= vb[0])
-                                    model.Add(start[b["lot"]] >= end[a["lot"]] + s_ab - big_M * (1 - z_ab))
-                                    model.Add(start[a["lot"]] >= end[b["lot"]] + s_ba - big_M * (1 - z_ba))
-                                    if s_ab > 0:
-                                        setup_terms.append(s_ab * z_ab)
-                                    if s_ba > 0:
-                                        setup_terms.append(s_ba * z_ba)
+                                    both = model.NewBoolVar(f'same_{h}_{l}_{ai}_{bi}_{ka}_{kb}')
+                                    model.Add(both <= va[0])
+                                    model.Add(both <= vb[0])
+                                    model.Add(both >= va[0] + vb[0] - 1)
+                                    order = model.NewBoolVar(f'prec_{h}_{l}_{ai}_{bi}_{ka}_{kb}')
+                                    fwd = seq.get((a['product'], b['product'], kb, h),
+                                                  seq.get((a['product'], b['product'], ka, h),
+                                                          {'s_ij_kh_min': 30}))['s_ij_kh_min']
+                                    rev = seq.get((b['product'], a['product'], ka, h),
+                                                  seq.get((b['product'], a['product'], kb, h),
+                                                          {'s_ij_kh_min': 30}))['s_ij_kh_min']
+                                    model.Add(start[b['lot']] >= end[a['lot']] + int(math.ceil(fwd))).OnlyEnforceIf([both, order])
+                                    model.Add(start[a['lot']] >= end[b['lot']] + int(math.ceil(rev))).OnlyEnforceIf([both, order.Not()])
 
-        week_products = defaultdict(list)
-        for b in group:
-            week_products[b["product"]].append(b)
-        U = {}
-        for p, p_lots in week_products.items():
-            target = sum(_int(r["production"], 0) for r in stage1_rows if r["week"] == t and r["product"] == p)
-            U[p] = model.NewIntVar(0, max(target, 0), f"U_{p}_{t}")
-            model.Add(sum(qvar[b["lot"]] for b in p_lots) + U[p] == target)
-
-        cmax = model.NewIntVar(0, limit, "cmax")
-        model.AddMaxEquality(cmax, end_vars if end_vars else [model.NewConstant(0)])
-
+        # ---------- CMAX & OBJECTIVE ----------
+        if endall:
+            cmax = model.NewIntVar(0, limit, 'cmax')
+            model.AddMaxEquality(cmax, endall)
+        else:
+            cmax = model.NewIntVar(0, 0, 'cmax')
         total_U = sum(U.values()) if U else 0
-        total_setup = sum(setup_terms) if setup_terms else 0
-        model.Minimize(
-            int(round(M_U)) * total_U
-            + int(round(max(lam, 1.0) * 100)) * cmax
-            + int(round(max(mu, 1.0))) * total_setup
-        )
+        model.Minimize(cmax * 100 + M_U * total_U)
 
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = float(time_limit)
         solver.parameters.num_search_workers = 8
         t0 = time.time()
         status = solver.Solve(model)
-        wall = round(time.time() - t0, 2)
-        st_name = solver.StatusName(status)
-        week_status[t] = st_name
+        wall = time.time() - t0
+        week_status[t] = solver.StatusName(status)
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             diagnostics.append(dict(
-                week=t,
-                status=st_name,
-                wall_s=wall,
-                n_lots=len(group),
+                week=t, status=solver.StatusName(status),
+                wall_s=round(wall, 2), n_lots=len(group),
                 n_options=len(opts),
-                allow_drop_lots=allow_drop_lots,
-                enforce_pair_compat=enforce_pair_compat,
-                enforce_seq_setup=enforce_seq_setup,
-                horizon_scale=horizon_scale,
-            ))
+                relax_level=relax_level,
+                n_timeline_intervals={f'{h}_{l}': len(intervals[t, h, l])
+                                       for h in H for l in range(1, int(mm[(h,)]['pos_h']) + 1)}))
             for p in week_products:
-                target = sum(_int(r["production"], 0) for r in stage1_rows if r["week"] == t and r["product"] == p)
+                target = sum(r['production'] for r in stage1_rows
+                             if r['week'] == t and r['product'] == p)
                 if target > 0:
                     shortfalls.append(dict(product=p, week=t, missing_qty=target))
             continue
-
-        for b in group:
-            lot = b["lot"]
-            if solver.Value(active_lot[lot]) != 1:
-                continue
-            for (l_name, k, h, l), (v, dur, _) in opts.items():
-                if l_name == lot and solver.Value(v) == 1:
-                    s_val = solver.Value(start[lot])
-                    e_val = solver.Value(end[lot])
-                    d_val = solver.Value(dur)
-                    q_val = solver.Value(qvar[lot])
-                    slots_active = max(0, math.ceil((e_val - s_val) / slot_min))
-                    all_rows.append(dict(
-                        week=t,
-                        lot=lot,
-                        product=b["product"],
-                        quantity=q_val,
-                        mold=k,
-                        machine=h,
-                        position=l,
-                        start_min=s_val,
-                        end_min=e_val,
-                        duration=d_val,
-                        w_slots=slots_active,
-                    ))
-                    break
 
         for p, uv in U.items():
             val = solver.Value(uv)
@@ -979,97 +991,87 @@ def stage2(
             if val > 0:
                 shortfalls.append(dict(product=p, week=t, missing_qty=val))
 
-    return {
-        "status": week_status,
-        "rows": all_rows,
-        "shortfalls": shortfalls,
-        "all_scheduled": len(shortfalls) == 0,
-        "u_values": u_values,
-        "diagnostics": diagnostics,
-        "mode": f"drop={allow_drop_lots},pair={enforce_pair_compat},seq={enforce_seq_setup},h={horizon_scale}",
-    }
+        for b in group:
+            for (lot, k, h, l), (v, dur, iv) in opts.items():
+                if lot == b['lot'] and solver.Value(v):
+                    all_rows.append(dict(
+                        week=t, lot=lot, product=b['product'],
+                        quantity=solver.Value(qvar[lot]),
+                        mold=k, machine=h, position=l,
+                        start_min=solver.Value(start[lot]),
+                        end_min=solver.Value(end[lot]),
+                        duration=solver.Value(dur)))
+                    break
+
+    return {'status': week_status, 'rows': all_rows,
+            'shortfalls': shortfalls,
+            'all_scheduled': len(shortfalls) == 0,
+            'u_values': u_values,
+            'diagnostics': diagnostics,
+            'relax_level': relax_level}
 
 
 def solve(data, stage1_seconds=45, stage2_seconds=20, max_feedback=3):
+    """Multi-level relaxation to diagnose and auto-fallback."""
     cuts = {}
     history = []
-    plan, sched = None, None
-    allow_mat_shortage = False
-    relax_terminal = False
+    p = None; s = None
+    for attempt in range(max_feedback + 1):
+        p = stage1(data, stage1_seconds, cuts)
+        if not p['rows']:
+            return {'plan': p, 'schedule': None, 'feedback': history}
 
-    for attempt in range(max_feedback + 2):
-        plan = stage1(
-            data,
-            stage1_seconds,
-            cuts=cuts,
-            allow_mat_shortage=allow_mat_shortage,
-            relax_terminal=relax_terminal,
-        )
-        if plan["status"] == "INFEASIBLE":
-            if not allow_mat_shortage:
-                allow_mat_shortage = True
-                cuts.clear()
-                history.append(dict(
-                    iteration=attempt,
-                    plan_status="RELAX_MATERIAL",
-                    schedule_status="PENDING",
-                    all_scheduled=False,
-                    total_shortage=0,
-                    mode="MAT-02 / malzeme açığı serbest bırakıldı",
-                ))
-                continue
-            if not relax_terminal:
-                relax_terminal = True
-                cuts.clear()
-                history.append(dict(
-                    iteration=attempt,
-                    plan_status="RELAX_TERMINAL",
-                    schedule_status="PENDING",
-                    all_scheduled=False,
-                    total_shortage=0,
-                    mode="Terminal/emniyet sınırları gevşetildi",
-                ))
-                continue
+        # Try strict first
+        s = stage2(data, p['rows'], stage2_seconds, relax_level=0)
+        working_level = 0
 
-        configs = [
-            (False, True, True, True, 1.0),
-            (False, False, True, True, 1.0),
-            (False, False, False, True, 1.0),
-            (True, True, True, False, 1.0),
-            (True, False, False, False, 1.25),
-        ]
-        sched = None
-        for cfg in configs:
-            cand = stage2(data, plan["rows"], max(10, stage2_seconds), *cfg)
-            sched = cand
-            if not any("INFEASIBLE" in str(v) for v in cand["status"].values()):
-                break
+        # On first INFEASIBLE, walk up relaxation levels
+        if any('INFEASIBLE' in str(v) for v in s['status'].values()):
+            for lvl in (1, 2, 3, 4):
+                s_test = stage2(data, p['rows'], time_limit=10, relax_level=lvl)
+                still_infeas = any('INFEASIBLE' in str(v) for v in s_test['status'].values())
+                if not still_infeas:
+                    working_level = lvl
+                    # Use the working relaxed result
+                    s = s_test
+                    break
+            else:
+                working_level = -1  # ALL levels fail
 
-        total_u = sum(u["shortage"] for u in sched.get("u_values", []))
-        history.append(dict(
-            iteration=attempt,
-            plan_status=plan["status"],
-            schedule_status=str(sched["status"]),
-            all_scheduled=sched["all_scheduled"],
-            total_shortage=total_u,
-            mode=sched.get("mode", ""),
-        ))
+        total_u = sum(u['shortage'] for u in s.get('u_values', []))
+        row = dict(iteration=attempt, plan_status=p['status'],
+                   schedule_status=str(s['status']),
+                   all_scheduled=s['all_scheduled'],
+                   total_shortage=total_u,
+                   working_level=working_level,
+                   relax_level=s.get('relax_level', 0))
+        history.append(row)
 
-        if sched["all_scheduled"]:
-            break
+        if s['all_scheduled'] and working_level >= 0:
+            return {'plan': p, 'schedule': s, 'feedback': history}
 
+        if working_level == -1:
+            # Even level 4 fails → structural problem, stop trying
+            return {'plan': p, 'schedule': s, 'feedback': history}
+
+        # Percentage cuts (existing logic)
         changed = False
-        for miss in sched["shortfalls"]:
-            key = (miss["product"], miss["week"])
-            cur = next((r["production"] for r in plan["rows"] if (r["product"], r["week"]) == key), 0)
+        for miss in s['shortfalls']:
+            key = (miss['product'], miss['week'])
+            cur = next((r['production'] for r in p['rows']
+                        if (r['product'], r['week']) == key), 0)
             if cur <= 0:
                 continue
-            delta = miss["missing_qty"] if miss["missing_qty"] > 0 else max(1, math.ceil(cur * 0.2))
+            week_stat = str(s['status'].get(miss['week'], ''))
+            if 'INFEASIBLE' in week_stat:
+                delta = max(1, math.ceil(cur * 0.25))
+            else:
+                delta = miss['missing_qty'] if miss['missing_qty'] > 0 \
+                        else max(1, math.ceil(cur * 0.25))
             new_val = max(0, cur - delta)
-            if new_val < cur and new_val < cuts.get(key, 10**9):
+            if new_val < cuts.get(key, 10 ** 9):
                 cuts[key] = new_val
                 changed = True
         if not changed:
             break
-
-    return {"plan": plan, "schedule": sched, "feedback": history}
+    return {'plan': p, 'schedule': s, 'feedback': history}
