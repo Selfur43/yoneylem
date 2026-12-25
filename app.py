@@ -21,13 +21,12 @@ if up is not None:
                    f"{len(data['_sets']['H'])} makine; parametreler okundu.")
         with st.expander('Veri kaynağı override log'):
             st.write('\n'.join(data.get('_override_log', [])))
-        with st.expander('Parametre örnekleri'):
-            st.dataframe(pd.DataFrame(data['DEMAND_STOCK']))
 
         if st.button('Modeli çöz', type='primary'):
             with st.spinner('MILP ve CP-SAT modelleri çözülüyor...'):
                 result = solve(data, t1, t2, iterations)
 
+            # ---------- PLAN ----------
             st.subheader('Aşama 1: Üretim planı')
             st.write('Durum:', result['plan']['status'])
             if result['plan']['rows']:
@@ -43,6 +42,7 @@ if up is not None:
                 st.subheader('Gecikme yaş kohortları (FIFO)')
                 st.dataframe(pd.DataFrame(result['plan'].get('backlog_cohorts', [])), use_container_width=True)
 
+            # ---------- SCHEDULE ----------
             if result['schedule']:
                 st.subheader('Aşama 2: Vulkanizasyon lot çizelgesi')
                 st.json(result['schedule']['status'])
@@ -57,12 +57,14 @@ if up is not None:
                         total_min=('duration', 'sum'),
                         lots=('lot', 'count')).reset_index()
                     st.dataframe(pivot, use_container_width=True)
+
                 if not result['schedule']['all_scheduled']:
                     st.error('Tüm lotlar çizelgelenemedi. Tanılama bilgisine bakın.')
                 if result['schedule'].get('diagnostics'):
                     st.subheader('Çizelgeleme tanılama')
                     st.dataframe(pd.DataFrame(result['schedule']['diagnostics']), use_container_width=True)
 
+            # ---------- FEEDBACK ----------
             st.subheader('Geri besleme kaydı')
             st.dataframe(pd.DataFrame(result['feedback']), use_container_width=True)
 
