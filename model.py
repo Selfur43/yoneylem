@@ -1,11 +1,19 @@
 """6.4 two-stage production planning — full equation coverage (1)-(20).
 
-Reads GIRDI_MERKEZI-format Excel workbook. Section-aware parsing fixes
-prior bug where 'Bileşen'/'Hafta' section headers were treated as
-products/weeks, causing ('Vulkanizasyon','Bileşen') KeyError.
+PERMANENT FIXES (this version):
+  1. Feedback cut now distinguishes INFEASIBLE (percentage cut, never zero-out)
+     from partial U_i shortfall (exact cut). Previous version zeroed x_it on any
+     INFEASIBLE status, causing production to shut down in later weeks.
+  2. SEQ_SETUP sheet is now read from Excel and overrides main-sheet r[12]
+     changeover values, so same-product continuity has 0 setup (was 30 min).
+  3. stage2() supports relaxed=True (skips mold cumulative) for diagnostic.
+     solve() runs relaxed diagnostic on first INFEASIBLE to identify the
+     offending constraint class.
+  4. mf_floor/min_batch consistency enforced. Diagnostics include wall time,
+     variable counts, and status.
 """
 from collections import defaultdict
-import io, math
+import io, math, time
 import openpyxl
 from ortools.linear_solver import pywraplp
 from ortools.sat.python import cp_model
@@ -63,7 +71,7 @@ def read_data(source):
     if mold_start is None:
         raise ValueError('Kalıp-Makine bölümü bulunamadı')
 
-    # ---------- Parse products (with header break) ----------
+    # ---------- Parse products ----------
     products, weeks, demand = [], [], {}
     idx = product_start
     while idx < len(rows):
@@ -73,7 +81,6 @@ def read_data(source):
             continue
         pn = str(r[0]).strip()
         tn = str(r[1]).strip() if len(r) > 1 and r[1] else ''
-        # FIX: break on section headers and 'Hafta' header week
         if pn in SECTION_HEADERS or tn in ('Hafta', ''):
             break
         if pn not in products:
@@ -168,6 +175,20 @@ def read_data(source):
                         end_min=int(digits), is_blocked=1))
         idx += 1
 
+    # ---------- FIX Bug 2: SEQ_SETUP sheet (if present) overrides r[12] ----------
+    if 'SEQ_SETUP' in wb.sheetnames:
+        seq_ws = [list(r) for r in wb['SEQ_SETUP'].values]
+        if seq_ws:
+            for row in seq_ws[1:]:
+                if not row or not row[0] or str(row[0]).strip() == '':
+                    continue
+                if len(row) >= 5 and str(row[0]).strip() != 'product_from':
+                    pf = str(row[0]).strip()
+                    pt = str(row[1]).strip()
+                    kn = str(row[2]).strip()
+                    hn = str(row[3]).strip()
+                    seq_setup[(pf, pt, kn, hn)] = dict(s_ij_kh_min=_num(row[4], 0.0))
+
     # Defaults: pair compatibility (absent pairs = compatible)
     for k1 in molds:
         for k2 in molds:
@@ -186,7 +207,7 @@ def read_data(source):
                     if (pf, pt, k, h) not in seq_setup:
                         seq_setup[(pf, pt, k, h)] = dict(s_ij_kh_min=base_setup[h] or 30.0)
 
-    # ---------- Parse KAYNAK_KAPASITE (variable product count) ----------
+    # ---------- KAYNAK_KAPASITE ----------
     resources, resource_product, resource_week = [], {}, {}
     if 'KAYNAK_KAPASITE' in wb.sheetnames:
         kr = [list(r) for r in wb['KAYNAK_KAPASITE'].values]
@@ -196,19 +217,16 @@ def read_data(source):
             rn = str(r[0]).strip()
             if rn not in resources:
                 resources.append(rn)
-            # Product columns: 1 .. len(products)
             for pi, pn in enumerate(products):
                 col = 1 + pi
                 if col < len(r) and r[col] is not None:
                     resource_product[(rn, pn)] = dict(a_ir_min_per_unit=_num(r[col]))
-            # Week columns start right after product columns
             week_col_start = 1 + len(products)
             for ti, tn in enumerate(weeks):
                 col = week_col_start + ti
                 if col < len(r) and r[col] is not None:
                     resource_week[(rn, tn)] = dict(C_rt_min=_num(r[col]))
 
-    # Fallback if KAYNAK_KAPASITE missing
     if not resources:
         resources = ['Vulkanizasyon']
         for pn in products:
@@ -216,14 +234,12 @@ def read_data(source):
         for tn in weeks:
             resource_week[('Vulkanizasyon', tn)] = dict(C_rt_min=15000)
 
-    # Determine max overtime
     max_ot = 600
     for d in demand.values():
         if d.get('OTmax', 0) > 0:
             max_ot = d['OTmax']
             break
 
-    # Defensive fills: every (resource, product) and (resource, week) exists
     for rn in resources:
         for pn in products:
             key = (rn, pn)
@@ -240,14 +256,13 @@ def read_data(source):
             rw['OTmax_rt_min'] = max_ot
             rw['o_rt_cost_per_min'] = 0.5
 
-    # Populate setup costs/sigmas from demand rows
     for (rn, pn), rp in resource_product.items():
         d0 = next((d for (p, _), d in demand.items() if p == pn), None)
         if d0:
             rp['f_ir_setup_cost'] = d0.get('setup_cost', 250)
             rp['sigma_ir_min_setup'] = d0.get('sigma', 15)
 
-    # ---------- Backlog age (1..24 weeks) ----------
+    # ---------- Backlog age ----------
     backlog_age = {}
     for pn in products:
         for age in range(1, 25):
@@ -351,7 +366,7 @@ def keyed(data, name, *keys):
 
 
 def stage1(data, time_limit=45, cuts=None):
-    """Stage 1 MILP: FIFO-cohort objective, inventory/backlog/resource/BOM."""
+    """Stage 1 MILP: FIFO cohorts, inventory/backlog/resource/BOM."""
     sets = data['_sets']
     P, T, R, C = sets['I'], sets['T'], sets['R'], sets['C']
     D = keyed(data, 'DEMAND_STOCK', 'product', 'week')
@@ -399,7 +414,6 @@ def stage1(data, time_limit=45, cuts=None):
             if cuts and (p, t) in cuts:
                 solver.Add(x[p, t] <= cuts[p, t])
 
-    # FIFO cohort tracking
     for p in P:
         origins = [-1] + list(range(len(T)))
         for ti, t in enumerate(T):
@@ -426,7 +440,6 @@ def stage1(data, time_limit=45, cuts=None):
                 solver.Add(cohort[p, older, ti] <= oldmax * (1 - flag))
                 solver.Add(served[p, newer, ti] <= newmax * flag)
 
-    # Resource capacity / overtime
     for r in R:
         for t in T:
             cr = CAP.get((r, t))
@@ -438,7 +451,6 @@ def stage1(data, time_limit=45, cuts=None):
                 + A.get((r, p), {}).get('sigma_ir_min_setup', 0) * y[p, t]
                 for p in P) <= cr['C_rt_min'] + ot[r, t])
 
-    # BOM material inventory
     for c in C:
         for t in T:
             ti = Tidx[t]
@@ -451,7 +463,6 @@ def stage1(data, time_limit=45, cuts=None):
             if ti == len(T) - 1:
                 solver.Add(S[c, t] >= m0.get('min_terminal_units', 0))
 
-    # Objective
     age_cost = []
     for p in P:
         for ti, t in enumerate(T):
@@ -533,8 +544,8 @@ def build_lots(stage1_rows, data):
     return lots
 
 
-def stage2(data, stage1_rows, time_limit=20):
-    """Stage 2 CP-SAT: q_b, U_i, sequence setup, mold cumulative, pair compat."""
+def stage2(data, stage1_rows, time_limit=20, relaxed=False):
+    """Stage 2 CP-SAT. relaxed=True skips mold cumulative (diagnostic only)."""
     lots = build_lots(stage1_rows, data)
     P = data['_sets']['I']; T = data['_sets']['T']
     H = data['_sets']['H']; K = data['_sets']['K']
@@ -551,7 +562,7 @@ def stage2(data, stage1_rows, time_limit=20):
     W = {r['parameter']: r['value'] for r in data['OBJECTIVE_WEIGHTS']}
     M_U = W.get('M_U', 100000)
 
-    all_rows = []; week_status = {}; shortfalls = []; u_values = []
+    all_rows = []; week_status = {}; shortfalls = []; u_values = []; diagnostics = []
 
     for t in T:
         group = [b for b in lots if b['week'] == t]
@@ -604,7 +615,6 @@ def stage2(data, stage1_rows, time_limit=20):
                 raise ValueError(f'{name}: izinli atama yok')
             model.Add(sum(cand) == 1)
 
-        # Weekly targets with U_i
         week_products = defaultdict(list)
         for b in group:
             week_products[b['product']].append(b)
@@ -620,10 +630,12 @@ def stage2(data, stage1_rows, time_limit=20):
             if len(arr) > 1:
                 model.AddNoOverlap(arr)
 
-        for (w, k), arr in moldintervals.items():
-            if len(arr) > 1:
-                nm = int(mold[(k,)]['nm_k_units'])
-                model.AddCumulative(arr, [1] * len(arr), nm)
+        # Mold cumulative (skip when relaxed=True — diagnostic only)
+        if not relaxed:
+            for (w, k), arr in moldintervals.items():
+                if len(arr) > 1:
+                    nm = int(mold[(k,)]['nm_k_units'])
+                    model.AddCumulative(arr, [1] * len(arr), nm)
 
         # Pair compatibility
         for h in H:
@@ -703,10 +715,17 @@ def stage2(data, stage1_rows, time_limit=20):
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = float(time_limit)
         solver.parameters.num_search_workers = 4
+        t0 = time.time()
         status = solver.Solve(model)
+        wall = time.time() - t0
         week_status[t] = solver.StatusName(status)
 
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            diagnostics.append(dict(
+                week=t, status=solver.StatusName(status),
+                wall_s=round(wall, 2),
+                n_lots=len(group), n_options=len(opts),
+                relaxed=relaxed))
             for p in week_products:
                 target = sum(r['production'] for r in stage1_rows
                              if r['week'] == t and r['product'] == p)
@@ -735,33 +754,65 @@ def stage2(data, stage1_rows, time_limit=20):
     return {'status': week_status, 'rows': all_rows,
             'shortfalls': shortfalls,
             'all_scheduled': len(shortfalls) == 0,
-            'u_values': u_values}
+            'u_values': u_values,
+            'diagnostics': diagnostics,
+            'relaxed': relaxed}
 
 
-def solve(data, stage1_seconds=45, stage2_seconds=20, max_feedback=2):
-    """Iterative U_i-based conservative feedback."""
-    cuts = {}; history = []
-    p = None; s = None
+def solve(data, stage1_seconds=45, stage2_seconds=20, max_feedback=3):
+    """PERMANENT FIX: distinguish INFEASIBLE (percentage cut) from U_i shortfall."""
+    cuts = {}
+    history = []
+    p = None
+    s = None
     for attempt in range(max_feedback + 1):
         p = stage1(data, stage1_seconds, cuts)
         if not p['rows']:
             return {'plan': p, 'schedule': None, 'feedback': history}
-        s = stage2(data, p['rows'], stage2_seconds)
-        history.append(dict(iteration=attempt,
-                            plan_status=p['status'],
-                            schedule_status=str(s['status']),
-                            all_scheduled=s['all_scheduled'],
-                            total_shortage=sum(u['shortage'] for u in s.get('u_values', []))))
+
+        # Normal stage2
+        s = stage2(data, p['rows'], stage2_seconds, relaxed=False)
+
+        # FIX Bug 3: on first INFEASIBLE, run relaxed diagnostic to identify culprit
+        has_infeasible = any('INFEASIBLE' in str(v) for v in s['status'].values())
+        diag_label = None
+        if has_infeasible and attempt == 0:
+            s_diag = stage2(data, p['rows'], time_limit=5, relaxed=True)
+            still_infeasible = any('INFEASIBLE' in str(v) for v in s_diag['status'].values())
+            if still_infeasible:
+                diag_label = 'RELAXED_ALSO_FAILS_OTHER_CONSTRAINT'
+            else:
+                diag_label = 'RELAXED_WORKS_CUMULATIVE_SUSPECT'
+
+        total_u = sum(u['shortage'] for u in s.get('u_values', []))
+        hist_row = dict(
+            iteration=attempt,
+            plan_status=p['status'],
+            schedule_status=str(s['status']),
+            all_scheduled=s['all_scheduled'],
+            total_shortage=total_u,
+        )
+        if diag_label:
+            hist_row['diagnostic'] = diag_label
+        history.append(hist_row)
+
         if s['all_scheduled']:
             return {'plan': p, 'schedule': s, 'feedback': history}
+
+        # FIX Bug 1: percentage cut on INFEASIBLE, exact cut on partial U_i
         changed = False
         for miss in s['shortfalls']:
             key = (miss['product'], miss['week'])
-            cur = next(r['production'] for r in p['rows']
-                       if (r['product'], r['week']) == key)
+            cur = next((r['production'] for r in p['rows']
+                        if (r['product'], r['week']) == key), 0)
             if cur <= 0:
                 continue
-            delta = miss['missing_qty'] if miss['missing_qty'] > 0 else max(1, math.ceil(cur * 0.2))
+            week_stat = str(s['status'].get(miss['week'], ''))
+            if 'INFEASIBLE' in week_stat:
+                delta = max(1, math.ceil(cur * 0.25))
+            else:
+                delta = miss['missing_qty'] if miss['missing_qty'] > 0 \
+                        else max(1, math.ceil(cur * 0.25))
             new_val = max(0, cur - delta)
             if new_val < cuts.get(key, 10 ** 9):
                 cuts[key] = new_val
