@@ -2,12 +2,19 @@ import io
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from equation_audit import audit_rows
+from equation_audit import audit_rows, independent_excel_equation_audit
 from model import read_data, solve
 
 st.set_page_config(page_title="6.4 Yöneylem Araştırması", layout="wide")
 st.title("6.4 | İki Aşamalı Üretim Planlama ve Çizelgeleme")
 st.caption("Sentetik ticari araç hava yayı senaryosu. Sonuçlar fabrika performansını temsil etmez.")
+
+st.info("Denklem (1): Word agirlikli tek amac fonksiyonu dogrudan minimize edilir. Denklem (4): M_B>M_L>0 dogrulanir; kesin leksikografik baskinlik otomatik iddia edilmez. B0>0 icin yas dagilimi gereklidir.")
+st.info("Lot sayisi Word B_it kumesinde sabittir; Python lot sayisini optimize etmez. LOTS sayfasinin asgari miktar siniri kontrol edilir. Lot miktari q_b: LOTS sayfasindaki lot/product/week kimlikleri sabittir; miktarlar CP-SAT tarafindan optimize edilir. Otomatik lot bolme yapilmaz.")
+st.info("Denklem (12): Her olusturulan lot tam olarak bir kalip-makine-pozisyona atanir; lot iptali kapatilmistir. U_i kismi miktar eksigini temsil etmeye devam eder.")
+st.info("Denklem (14)-(16): LOT_INITIAL_SETUP sayfasinda lot,mold,machine,position,eta_min zorunludur. eta yalniz ilk lota, s yalniz dogrudan ardisa uygulanir.")
+st.info("Denklem (17)-(19): yarim-acik [ST,CT) araliklari ile ayni tam-dakika theta indeksinde kalip sayisi, pozisyon ve ikili uyumluluk kontrol edilir. Kesirli zaman esdegerligi iddia edilmez.")
+st.info("Denklem (9): DEMAND_STOCK sayfasina terminal_max_units sutunu ekleyin; H4 icin her urunun I_i^term ust sinirini adet olarak girin. Eksikse model durur.")
 
 up = st.file_uploader("Parametre Excel dosyasını yükleyin (.xlsx)", type=["xlsx"])
 c1, c2, c3 = st.columns(3)
@@ -16,10 +23,10 @@ with c1:
 with c2:
     t2 = st.number_input("Hafta başı CP-SAT süre sınırı (sn)", min_value=3, max_value=120, value=20)
 with c3:
-    iterations = st.number_input("Geri besleme denemesi", min_value=0, max_value=5, value=3)
+    iterations = st.number_input("Geri besleme (kanıtlı no-good kesmesi)", min_value=0, max_value=100, value=10)
 
 
-def _build_excel_bytes(plan: dict, sched: dict | None, feedback: list) -> bytes:
+def _build_excel_bytes(plan: dict, sched: dict | None, feedback: list, certificate: dict) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         sheets = {
@@ -28,11 +35,22 @@ def _build_excel_bytes(plan: dict, sched: dict | None, feedback: list) -> bytes:
             "Malzeme_Acigi": pd.DataFrame(plan.get("material_shortage", [])),
             "Kapasite": pd.DataFrame(plan.get("capacity", [])),
             "Gecikme_Yas": pd.DataFrame(plan.get("backlog_cohorts", [])),
+            "L_itd_Kumulatif": pd.DataFrame(plan.get("backlog_age_cumulative", [])),
+            "Amac_Oncelikleri": pd.DataFrame(plan.get("objective_priority_passes", [])),
+            "Katsayi1_4": pd.DataFrame([plan.get("priority_coefficient_check", {})]),
             "Cizelge": pd.DataFrame(sched.get("rows", []) if sched else []),
+            "ArdisikGecisler": pd.DataFrame(sched.get("sequence_transitions", []) if sched else []),
+            "KalipKullanimAraliklari": pd.DataFrame(sched.get("mold_occupancy", []) if sched else []),
+            "KalipDenklemDenetimi": pd.DataFrame(sched.get("mold_audit", []) if sched else []),
             "EksikHedef": pd.DataFrame(sched.get("u_values", []) if sched else []),
             "Tanilama": pd.DataFrame(sched.get("diagnostics", []) if sched else []),
             "GeriBesleme": pd.DataFrame(feedback),
+              "SureDenklem14": pd.DataFrame(sched.get("time_equation_audit", []) if sched else []),
             "DenklemDenetimi": pd.DataFrame(audit_rows()),
+            "Bagimsiz20Denklem": pd.DataFrame(independent_excel_equation_audit(data, plan, sched)),
+            "Amac2Sinirlar": pd.DataFrame((sched or {}).get("objective_audit", [])),
+            "Amac2GercekGecis": pd.DataFrame((sched or {}).get("sequence_transitions", [])),
+            "GlobalKanıt": pd.DataFrame([certificate]),
         }
         for sheet_name, df in sheets.items():
             df.to_excel(writer, sheet_name=sheet_name, index=False)
@@ -83,6 +101,9 @@ if up is not None:
 
             with tabs[0]:
                 st.write("Durum:", plan.get("status", "Bilinmiyor"))
+                st.write("Agirlikli amac optimumluk kaniti:", plan.get("weighted_objective_proven", False))
+                st.write("Katsayi denetimi:", plan.get("priority_coefficient_check", {}))
+                st.dataframe(pd.DataFrame(plan.get("objective_priority_passes", [])))
                 if plan.get("relaxed_material"):
                     st.warning("Girdi dosyasındaki malzeme açığı (örn. MAT-02) nedeniyle açık değişkeni devreye alındı.")
                 if plan.get("relaxed_terminal"):
@@ -132,7 +153,7 @@ if up is not None:
                         df_w["resource_pos"] = (
                             df_w["machine"].astype(str) + " - P" + df_w["position"].astype(str)
                         )
-                        base_dt = pd.Timestamp("2026-01-01")
+                        base_dt = pd.Timestamp("2026-01-01") + pd.Timedelta(weeks=sorted(df_s["week"].unique()).index(week_sel))
                         fig_g = px.timeline(
                             df_w,
                             x_start=base_dt + pd.to_timedelta(df_w["start_min"], unit="m"),
@@ -149,11 +170,13 @@ if up is not None:
                         st.subheader("Eksik hedef (U_i)")
                         st.dataframe(pd.DataFrame(sched["u_values"]), width="stretch")
                     if not sched.get("all_scheduled", False):
-                        st.warning("Bazı haftalarda hedef tamamen çizelgelenemedi; Tanılama sekmesini inceleyin.")
+                        st.info("U_i > 0: çizelge uygulanabilir olabilir; eksik miktar Denklem (2) amaç değerinde cezalandırılır. Küresel optimumluk kanıtlanmış değildir.")
                 else:
                     st.info("Aşama 2 çizelge çıktısı oluşmadı.")
 
             with tabs[2]:
+                st.subheader("Bütünleşik optimumluk kanıt kapsamı")
+                st.json(result.get("global_certificate", {}))
                 st.subheader("Geri besleme kaydı")
                 st.dataframe(pd.DataFrame(feedback), width="stretch")
                 if sched and sched.get("diagnostics"):
@@ -161,9 +184,10 @@ if up is not None:
                     st.dataframe(pd.DataFrame(sched["diagnostics"]), width="stretch")
 
             with tabs[3]:
-                st.dataframe(pd.DataFrame(audit_rows()), width="stretch")
+                st.dataframe(pd.DataFrame(independent_excel_equation_audit(data, plan, sched)), width="stretch")
+                st.caption("PASS_PARTIAL yalnız gözlemlenebilen sayısal koşulları doğrular. NOT_CHECKABLE ve küresel optimumluk ayrı değerlendirilir.")
 
-            excel_bytes = _build_excel_bytes(plan, sched, feedback)
+            excel_bytes = _build_excel_bytes(plan, sched, feedback, result.get("global_certificate", {}))
             st.download_button(
                 "Sonuçları Excel indir",
                 data=excel_bytes,
