@@ -1094,7 +1094,10 @@ def stage2(
 
         for (_, k, nm_k), arr in mold_intervals.items():
             if len(arr) > 1:
-                model.AddCumulative(arr, [1] * len(arr), nm_k)
+                if nm_k == 1:
+                    model.AddNoOverlap(arr)
+                else:
+                    model.AddCumulative(arr, [1] * len(arr), nm_k)
 
         if enforce_pair_compat:
             for h in H:
@@ -1196,6 +1199,45 @@ def stage2(
 
         cmax = model.NewIntVar(0, limit, "cmax")
         model.AddMaxEquality(cmax, end_vars if end_vars else [model.NewConstant(0)])
+
+        # --- Değişiklik 3: tek kalıplı ürünler için geçerli cmax alt sınırı ---
+        for p, p_lots in week_products.items():
+            compat_molds = [k for k in K if mp.get((p, k), {}).get("g_ik_binary") == 1]
+            if len(compat_molds) == 1:
+                k_only = compat_molds[0]
+                if _int(mold[(k_only,)].get("nm_k_units"), 1) == 1:
+                    taus = []
+                    for h in H:
+                        if mh.get((k_only, h), {}).get("c_kh_binary") == 1:
+                            tau_val = _num(ct.get((p, h), {}).get("tau_ih_min_per_unit"), 0)
+                            if tau_val > 0:
+                                taus.append(_exact_integer_minute(
+                                    tau_val, f"CURE_TIME[{p},{h}].tau_ih_min_per_unit"
+                                ))
+                    if taus:
+                        tau_min = min(taus)
+                        target_p = sum(_int(r["production"], 0) for r in stage1_rows
+                                       if r["week"] == t and r["product"] == p)
+                        model.Add(cmax >= tau_min * (target_p - U[p]))
+
+        # --- Değişiklik 4: pozisyon simetrisi kırma ---
+        for h in H:
+            pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
+            if pos >= 2:
+                used_pos = []
+                for l in range(1, pos + 1):
+                    terms = []
+                    for b in group:
+                        for k in K:
+                            opt = opts.get((b["lot"], k, h, l))
+                            if opt is not None:
+                                terms.append(opt[0])
+                    if terms:
+                        u = model.NewBoolVar(f"used_pos_{t}_{h}_{l}")
+                        model.AddMaxEquality(u, terms)
+                        used_pos.append(u)
+                for l in range(1, len(used_pos)):
+                    model.Add(used_pos[l - 1] >= used_pos[l])
 
         total_U = sum(U.values()) if U else 0
         total_setup = sum(setup_terms) if setup_terms else 0
