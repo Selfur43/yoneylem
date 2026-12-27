@@ -6,7 +6,7 @@ import time
 from fractions import Fraction
 from math import lcm
 import openpyxl
-from ortools.linear_solver import pywraplp
+from ortools.linear_solver.python import pywraplp
 from ortools.sat.python import cp_model
 
 SECTION_HEADERS = ("Ürün", "Bileşen", "Kalıp", "Makine", "Malzeme")
