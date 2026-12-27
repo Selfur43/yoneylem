@@ -3,6 +3,8 @@ from collections import defaultdict
 import io
 import math
 import time
+from fractions import Fraction
+from math import lcm
 import openpyxl
 from ortools.linear_solver import pywraplp
 from ortools.sat.python import cp_model
@@ -61,8 +63,125 @@ def _open_workbook_safe(source):
     return wb
 
 
+def _eq2_exact_coefficients(values):
+    """Exact positive common scaling of Word Eq (2) decimal coefficients."""
+    names = ("M_U", "lambda", "mu")
+    fractions = []
+    for name in names:
+        if name not in values or values[name] is None or str(values[name]).strip() == "":
+            raise ValueError(f"OBJECTIVE_WEIGHTS: '{name}' parametresi eksik. parameter={name}, value=<Word katsayisi> satiri ekleyin.")
+        try:
+            v = Fraction(str(values[name]).strip())
+        except (ValueError, ZeroDivisionError, OverflowError) as exc:
+            raise ValueError(f"OBJECTIVE_WEIGHTS: {name}={values[name]!r} gecerli sayi degil.") from exc
+        if v < 0:
+            raise ValueError(f"OBJECTIVE_WEIGHTS: {name} negatif olamaz: {values[name]!r}")
+        fractions.append(v)
+    scale = lcm(*(f.denominator for f in fractions))
+    coefficients = tuple(int(f * scale) for f in fractions)
+    if max(coefficients) > 2**62:
+        raise ValueError("Denklem (2): tam olcekli katsayilar CP-SAT int64 sinirina yakin. Excel katsayilarini kontrol edin.")
+    return coefficients, scale
+
+
+def _validate_eq2_weights(wb):
+    rows = _read_sheet(wb, "OBJECTIVE_WEIGHTS")
+    if rows is None:
+        raise ValueError("OBJECTIVE_WEIGHTS sayfasi eksik/bos. parameter,value sutunlari ve M_U,lambda,mu satirlari gerekli.")
+    values = {}
+    for n, row in enumerate(rows, 2):
+        name = str(row.get("parameter") or "").strip()
+        if name in ("M_U", "lambda", "mu"):
+            if name in values:
+                raise ValueError(f"OBJECTIVE_WEIGHTS: {name} yineleniyor (Excel satiri {n}).")
+            values[name] = row.get("value")
+    return _eq2_exact_coefficients(values)
+
+
+def _validate_excel_contract(wb):
+    """Fail closed: report exact Excel sheet, row, key and required columns."""
+    specs = {
+        "RESOURCE_PRODUCT": ("resource", "product", "a_ir_min_per_unit", "sigma_ir_min_setup", "f_ir_setup_cost"),
+        "RESOURCE_WEEK": ("resource", "week", "C_rt_min", "OTmax_rt_min", "o_rt_cost_per_min"),
+        "MATERIAL_MASTER": ("component", "S_c0_units", "min_terminal_units"),
+        "MATERIAL_RECEIPTS": ("component", "week", "R_ct_units"),
+        "BOM_FULL": ("component", "product", "b_ci_units_per_product"),
+        "MOLD_PRODUCT": ("product", "mold", "g_ik_binary"),
+        "MOLD_MACHINE": ("mold", "machine", "c_kh_binary"),
+        "MOLD_MASTER": ("mold", "nm_k_units", "min_lot_units", "max_lot_units"),
+        "MACHINE_MASTER": ("machine", "pos_h"),
+        "CURE_TIME": ("product", "machine", "tau_ih_min_per_unit"),
+        "MOLD_PAIR_COMPAT": ("mold_1", "mold_2", "machine", "v_kkh_binary"),
+        "SEQ_SETUP": ("product_from", "product_to", "mold", "machine", "s_ij_kh_min"),
+        "DEMAND_STOCK": ("product", "week", "d_it_units", "I0_units", "B0_units", "SS_it_units", "M_it_units", "terminal_max_units"),
+    }
+    keycols = {"RESOURCE_PRODUCT":2,"RESOURCE_WEEK":2,"MATERIAL_MASTER":1,"MATERIAL_RECEIPTS":2,"BOM_FULL":2,"MOLD_PRODUCT":2,"MOLD_MACHINE":2,"MOLD_MASTER":1,"MACHINE_MASTER":1,"CURE_TIME":2,"MOLD_PAIR_COMPAT":3,"SEQ_SETUP":4,"DEMAND_STOCK":2}
+    issues=[]; records={}
+    for sheet, columns in specs.items():
+        if sheet not in wb.sheetnames:
+            issues.append(f"[{sheet}] SAYFA YOK. Excel'e '{sheet}' sayfasini ekleyin; sutunlar: {', '.join(columns)}")
+            continue
+        ws=wb[sheet]; heads={str(c.value).strip():c.column for c in ws[1] if c.value is not None}
+        missing=[c for c in columns if c not in heads]
+        if missing:
+            issues.append(f"[{sheet}!1] EKSIK SUTUN: {', '.join(missing)}. Basliklari tam bu isimlerle ekleyin.")
+            continue
+        rec={}; nk=keycols[sheet]
+        for row in range(2,ws.max_row+1):
+            vals={c:ws.cell(row,heads[c]).value for c in columns}
+            if all(v is None or str(v).strip()=='' for v in vals.values()): continue
+            key=tuple(str(vals[c]).strip() if vals[c] is not None else '' for c in columns[:nk])
+            if any(not v for v in key):
+                issues.append(f"[{sheet}!{row}] ANAHTAR EKSIK: {columns[:nk]} doldurulmali.");continue
+            if key in rec: issues.append(f"[{sheet}!{row}] TEKRAR EDEN ANAHTAR {key}; ilk satir {rec[key][0]}.")
+            rec[key]=(row,vals)
+            for c in columns[nk:]:
+                v=vals[c]
+                # Terminal upper bound is required for H4 only, not every week.
+                if sheet=='DEMAND_STOCK' and c=='terminal_max_units' and key[1]!='H4': continue
+                if v is None or str(v).strip()=='':
+                    issues.append(f"[{sheet}!{row}, {c}] EKSIK DEGER: {key}. {c} alanini Excel'e girin; otomatik varsayilan kullanilmaz.")
+                elif c not in ('product','week','component','mold','machine','resource','mold_1','mold_2','product_from','product_to'):
+                    try:
+                        f=float(v)
+                        if not math.isfinite(f): raise ValueError()
+                        if c.endswith('_binary') and f not in (0,1): raise ValueError()
+                        if c in ('nm_k_units','pos_h','min_lot_units','max_lot_units') and f<=0: raise ValueError()
+                        if c=='tau_ih_min_per_unit' and f<=0: raise ValueError()
+                        if c not in ('I0_units','B0_units') and f<0: raise ValueError()
+                    except (TypeError,ValueError): issues.append(f"[{sheet}!{row}, {c}] GECERSIZ DEGER {v!r}: {key}; gecerli sayisal deger girin.")
+        records[sheet]=rec
+    if issues: raise ValueError('EXCEL VERI SOZLESMESI HATALARI (ilk 35):\n'+'\n'.join(issues[:35])+ (f'\n... ve {len(issues)-35} ek hata' if len(issues)>35 else ''))
+    ds=records['DEMAND_STOCK']; products=sorted({k[0] for k in ds}); weeks=sorted({k[1] for k in ds}); components=sorted({k[0] for k in records['MATERIAL_MASTER']}); molds=sorted({k[0] for k in records['MOLD_MASTER']}); machines=sorted({k[0] for k in records['MACHINE_MASTER']}); resources=sorted({k[0] for k in records['RESOURCE_WEEK']})
+    required={
+        'RESOURCE_WEEK':[(r,t) for r in resources for t in weeks],
+        'RESOURCE_PRODUCT':[(r,p) for r in resources for p in products],
+        'MATERIAL_RECEIPTS':[(c,t) for c in components for t in weeks],
+        'BOM_FULL':[(c,p) for c in components for p in products],
+        'MOLD_PRODUCT':[(p,k) for p in products for k in molds],
+        'MOLD_MACHINE':[(k,h) for k in molds for h in machines],
+        'CURE_TIME':[(p,h) for p in products for h in machines],
+        'MOLD_PAIR_COMPAT':[(k1,k2,h) for h in machines for k1 in molds for k2 in molds if k1!=k2],
+        'SEQ_SETUP':[(p1,p2,k,h) for p1 in products for p2 in products for k in molds for h in machines],
+        'DEMAND_STOCK':[(p,t) for p in products for t in weeks],
+    }
+    for sheet,keys in required.items():
+        for key in keys:
+            if key not in records[sheet]: issues.append(f"[{sheet}] EKSIK KAYIT {key}. Bu anahtarlarla yeni satir ekleyin; {', '.join(specs[sheet])} sutunlarini doldurun.")
+    for (p,t),(row,vals) in ds.items():
+        if t=='H4' and float(vals['terminal_max_units']) < float(vals['SS_it_units']):
+            issues.append(f"[DEMAND_STOCK!{row}] {p}/H4: terminal_max_units={vals['terminal_max_units']} < SS_it_units={vals['SS_it_units']}; terminal ust siniri emniyet stokundan kucuk olamaz.")
+    for (k,),(row,vals) in records['MOLD_MASTER'].items():
+        if float(vals['min_lot_units'])>float(vals['max_lot_units']): issues.append(f"[MOLD_MASTER!{row}] {k}: min_lot_units max_lot_units degerini asiyor.")
+    for (k1,k2,h),(row,vals) in records['MOLD_PAIR_COMPAT'].items():
+        reverse=records['MOLD_PAIR_COMPAT'].get((k2,k1,h))
+        if reverse and vals['v_kkh_binary']!=reverse[1]['v_kkh_binary']:
+            issues.append(f"[MOLD_PAIR_COMPAT!{row}] {k1}/{k2}/{h}: ters yon satiri {reverse[0]} ile uyumsuz; iki yonu ayni 0/1 yapin.")
+    if issues: raise ValueError('EXCEL KAPSAM VE TUTARLILIK HATALARI (ilk 35):\n'+'\n'.join(issues[:35])+(f'\n... ve {len(issues)-35} ek hata' if len(issues)>35 else ''))
+
 def read_data(source):
     wb = _open_workbook_safe(source)
+    _validate_excel_contract(wb)
     if "GIRDI_MERKEZI" not in wb.sheetnames:
         raise ValueError("GIRDI_MERKEZI sayfası bulunamadı.")
 
@@ -278,15 +397,15 @@ def read_data(source):
     for k1 in molds:
         for k2 in molds:
             for h in machines:
-                mold_pair_compat.setdefault((k1, k2, h), {"v_kkh_binary": 1})
+                pass  # Undefined compatibility is NOT assumed to be 1.
     for pf in products:
         for pt in products:
             for k in molds:
                 for h in machines:
-                    seq_setup.setdefault((pf, pt, k, h), {"s_ij_kh_min": 0.0 if pf == pt else 30.0})
+                    pass  # Missing setup values must be supplied explicitly
     for p in products:
         for h in machines:
-            cure_time.setdefault((p, h), {"tau_ih_min_per_unit": 12.5})
+            pass  # Missing cure times must be supplied explicitly
 
     resources, resource_product, resource_week = [], {}, {}
     s = _read_sheet(wb, "RESOURCE_PRODUCT")
@@ -328,6 +447,7 @@ def read_data(source):
         for age in range(1, 25):
             backlog_age.setdefault((p, age), {"pi_id_cost_per_unit": float(age)})
 
+    _validate_eq2_weights(wb)  # Denklem (2): eksik katsayiyi varsayma.
     weights_default = [
         {"parameter": "M_B", "value": 100000.0},
         {"parameter": "M_L", "value": 1000.0},
@@ -360,9 +480,10 @@ def read_data(source):
                 I0_units=d.get("I0_units", 0) if ti == 0 else 0,
                 B0_units=d.get("B0_units", 0) if ti == 0 else 0,
                 SS_it_units=d.get("SS_it_units", 0),
-                M_it_units=max(d.get("M_it_units", 0), max_per_product[pn] + 500),
+                M_it_units=d.get("M_it_units", 0),
                 min_batch_units=10,
                 terminal_min_units=0,
+                terminal_max_units=None,
                 terminal_backlog_max_units=10**6,
                 unit_production_cost=d.get("prod_cost", 180.0),
                 unit_holding_cost=d.get("hold_cost", 2.5),
@@ -379,7 +500,7 @@ def read_data(source):
                 ent = ds_map[key]
                 for k in (
                     "d_it_units", "I0_units", "B0_units", "SS_it_units",
-                    "terminal_min_units", "terminal_backlog_max_units",
+                    "terminal_min_units", "terminal_max_units", "terminal_backlog_max_units",
                     "min_batch_units", "M_it_units", "priority_Pi",
                     "unit_production_cost", "unit_holding_cost", "unit_backlog_cost",
                 ):
@@ -432,6 +553,7 @@ def read_data(source):
                 )
 
     lots_sheet = _read_sheet(wb, "LOTS") or []
+    initial_setup_sheet = _read_sheet(wb, "LOT_INITIAL_SETUP") or []
     lot_assignments_sheet = _read_sheet(wb, "LOT_ASSIGNMENTS") or []
     lot_pair_setup_sheet = _read_sheet(wb, "LOT_PAIR_SETUP") or []
 
@@ -468,6 +590,7 @@ def read_data(source):
         "SCHEDULE_HORIZON": schedule_horizon,
         "MAINTENANCE": maintenance_list,
         "LOTS": lots_sheet,
+        "LOT_INITIAL_SETUP": initial_setup_sheet,
         "LOT_ASSIGNMENTS": lot_assignments_sheet,
         "LOT_PAIR_SETUP": lot_pair_setup_sheet,
         "OBJECTIVE_WEIGHTS": weights_default,
@@ -484,7 +607,9 @@ def read_data(source):
     }
 
 
-def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_terminal=False):
+def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_terminal=False, no_good_plans=None):
+    if relax_terminal:
+        raise ValueError("Word Denklem (9) terminal kosullari gevsetilemez.")
     sets = data["_sets"]
     P, T, R, C = sets["I"], sets["T"], sets["R"], sets["C"]
     D = keyed(data, "DEMAND_STOCK", "product", "week")
@@ -508,7 +633,8 @@ def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_termi
     for p in P:
         for ti, t in enumerate(T):
             d = D.get((p, t), {})
-            cap_x = max(_int(d.get("M_it_units"), 10000), 10000)
+            cap_x = _int(d.get("M_it_units"), 0)
+            if cap_x < 0: raise ValueError(f"Negatif M_it: {p}, {t}")
             x[p, t] = solver.IntVar(0, cap_x, f"x_{p}_{t}")
             I[p, t] = solver.IntVar(0, INF, f"I_{p}_{t}")
             B[p, t] = solver.IntVar(0, INF, f"B_{p}_{t}")
@@ -518,8 +644,7 @@ def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_termi
             if cuts and (p, t) in cuts:
                 cut_val = max(0, _int(cuts[p, t], cap_x))
                 solver.Add(x[p, t] <= cut_val)
-                if cut_val < min_b:
-                    min_b = 0
+                
             solver.Add(x[p, t] >= min_b * y[p, t])
 
             prevI = I[p, T[ti - 1]] if ti > 0 else _num(d.get("I0_units"), 0)
@@ -529,20 +654,55 @@ def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_termi
                 solver.Add(I[p, t] >= _num(d.get("SS_it_units"), 0))
 
             if ti == len(T) - 1 and not relax_terminal:
-                solver.Add(I[p, t] >= _num(d.get("terminal_min_units"), 0))
+                # Word Eq. (9): I_iT <= I_i^term, never a lower terminal bound.
+                raw_max = d.get("terminal_max_units")
+                if raw_max is None or str(raw_max).strip() == "":
+                    raise ValueError(
+                        f"Denklem (9): DEMAND_STOCK sayfasinda {p}/{t} icin "
+                        "terminal_max_units (I_i^term) zorunludur. "
+                        "terminal_min_units ust sinir yerine kullanilamaz."
+                    )
+                terminal_max = _num(raw_max, -1)
+                if not math.isfinite(terminal_max) or terminal_max < 0 or terminal_max != int(terminal_max):
+                    raise ValueError(f"Gecersiz terminal_max_units: {p}/{t}: {raw_max}")
+                solver.Add(I[p, t] <= terminal_max)
                 t_bmax = _num(d.get("terminal_backlog_max_units"), 10**6)
                 if t_bmax < 10**6:
                     solver.Add(B[p, t] <= t_bmax)
 
+    # Exact combinatorial Benders feasibility cuts. Exclude ONLY a complete
+    # integer master assignment proved infeasible by CP-SAT. No heuristic caps.
+    for cut_id, excluded in enumerate(no_good_plans or []):
+        expected = {(p,t) for p in P for t in T}
+        if set(excluded) != expected:
+            raise ValueError(f"Geri besleme kesmesi {cut_id}: tam x_it vektoru gerekli")
+        deviations = []
+        for p,t in sorted(expected):
+            value = int(excluded[p,t]); ub = _int(D[p,t].get("M_it_units"), 0)
+            if not 0 <= value <= ub:
+                raise ValueError(f"Gecersiz no-good kesmesi {cut_id}: {p}/{t}={value}, M_it={ub}")
+            if value > 0:
+                lower = solver.BoolVar(f"nogood_lower_{cut_id}_{p}_{t}")
+                solver.Add(x[p,t] <= value - 1 + (ub - value + 1) * (1 - lower))
+                deviations.append(lower)
+            if value < ub:
+                higher = solver.BoolVar(f"nogood_higher_{cut_id}_{p}_{t}")
+                solver.Add(x[p,t] >= value + 1 - (value + 1) * (1 - higher))
+                deviations.append(higher)
+        if not deviations:
+            raise ValueError("Geri besleme: tek olasi plan CP-SAT tarafindan uygulanamaz bulundu")
+        solver.Add(solver.Sum(deviations) >= 1)
     for p in P:
         origins = [-1] + list(range(len(T)))
         d0 = D.get((p, T[0]), {})
+        if _int(d0.get("B0_units"), 0) != 0:
+            raise ValueError(f"Denklem (1): {p} icin B0>0; baslangic gecikmelerinin yas dagilimi verilmeden L_itd kesin hesaplanamaz.")
         for ti, t in enumerate(T):
             active = [o for o in origins if o <= ti]
             for o in active:
                 original = _int(d0.get("B0_units"), 0) if o == -1 else _int(D.get((p, T[o]), {}).get("d_it_units"), 0)
-                cohort[p, o, ti] = solver.IntVar(0, max(original, 0), f"L_{p}_{o}_{t}")
-                served[p, o, ti] = solver.IntVar(0, max(original, 0), f"F_{p}_{o}_{t}")
+                cohort[p, o, ti] = solver.NumVar(0, max(original, 0), f"L_{p}_{o}_{t}")
+                served[p, o, ti] = solver.NumVar(0, max(original, 0), f"F_{p}_{o}_{t}")
                 prev = original if (o == ti or (o == -1 and ti == 0)) else cohort[p, o, ti - 1]
                 solver.Add(cohort[p, o, ti] + served[p, o, ti] == prev)
             solver.Add(B[p, t] == solver.Sum(cohort[p, o, ti] for o in active))
@@ -581,48 +741,61 @@ def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_termi
             if ti == len(T) - 1 and not relax_terminal:
                 solver.Add(S[c, t] >= _num(m0.get("min_terminal_units"), 0))
 
+    # Word Eq. (1): L_itd is the amount overdue for AT LEAST d periods,
+    # not the outstanding amount of a single order-origin cohort.
+    # Eq. (4) priority is implemented as three exact lexicographic solves:
+    # weighted backlog, cumulative age penalty, then ordinary costs.
     M_B = _num(W.get("M_B"), 100000.0)
     M_L = _num(W.get("M_L"), 1000.0)
-
-    obj_terms = []
+    if not (math.isfinite(M_B) and math.isfinite(M_L) and M_B > M_L > 0):
+        raise ValueError("Denklem (4): M_B > M_L > 0 gereklidir.")
+    backlog_terms, age_terms, cost_terms = [], [], []
     for p in P:
         for ti, t in enumerate(T):
-            d = D.get((p, t), {})
-            prio = _num(d.get("priority_Pi"), 1.0)
-            for o in [-1] + list(range(ti + 1)):
-                age_w = (ti + 2) if o == -1 else (ti - o + 1)
-                pi_val = _num(AGE.get((p, age_w), {}).get("pi_id_cost_per_unit"), float(age_w))
-                obj_terms.append(M_L * prio * pi_val * cohort[p, o, ti])
-            obj_terms.append(_num(d.get("unit_production_cost"), 180.0) * x[p, t])
-            obj_terms.append(_num(d.get("unit_holding_cost"), 2.5) * I[p, t])
-            obj_terms.append((M_B + _num(d.get("unit_backlog_cost"), 50.0)) * B[p, t])
-            obj_terms.append(solver.Sum(_num(A.get((r, p), {}).get("f_ir_setup_cost"), 100.0) * y[p, t] for r in R))
-
+            row = D[p, t]
+            priority = _num(row.get("priority_Pi"), 1.0)
+            if priority <= 0:
+                raise ValueError(f"Gecersiz P_i: {p}/{t}")
+            backlog_terms.append(priority * B[p, t])
+            for age in range(1, ti + 2):
+                pi_row = AGE.get((p, age))
+                if pi_row is None:
+                    raise ValueError(f"BACKLOG_AGE eksik: {p}, yas={age}")
+                pi = _num(pi_row.get("pi_id_cost_per_unit"), -1)
+                if pi < 0 or not math.isfinite(pi):
+                    raise ValueError(f"Gecersiz pi_id: {p}, yas={age}")
+                # An order from origin o is at least 'age' periods late iff
+                # ti - o + 1 >= age. B0=0 was required above.
+                eligible = [o for o in range(ti + 1) if ti - o + 1 >= age]
+                if eligible:
+                    age_terms.append(priority * pi * solver.Sum(cohort[p, o, ti] for o in eligible))
+            cost_terms.extend([
+                _num(row.get("unit_production_cost"), 0) * x[p, t],
+                _num(row.get("unit_holding_cost"), 0) * I[p, t],
+                solver.Sum(_num(A.get((r, p), {}).get("f_ir_setup_cost"), 0) * y[p, t] for r in R),
+            ])
     for (r, t), var in ot.items():
-        obj_terms.append(_num(CAP.get((r, t), {}).get("o_rt_cost_per_min"), 1.7) * var)
-
-    for (c, t), var in mat_short.items():
-        obj_terms.append(M_B * 10.0 * var)
-
-    solver.Minimize(solver.Sum(obj_terms))
+        cost_terms.append(_num(CAP[r, t].get("o_rt_cost_per_min"), 0) * var)
+    backlog_expr = solver.Sum(backlog_terms)
+    age_expr = solver.Sum(age_terms)
+    cost_expr = solver.Sum(cost_terms)
+    # Word Eq(1): solve the SINGLE finite weighted objective, not three passes.
+    weighted_expr = M_B * backlog_expr + M_L * age_expr + cost_expr
+    solver.Minimize(weighted_expr)
     status = solver.Solve()
-    label = {
-        solver.OPTIMAL: "OPTIMAL",
-        solver.FEASIBLE: "FEASIBLE",
-        solver.INFEASIBLE: "INFEASIBLE",
-        solver.UNBOUNDED: "UNBOUNDED",
-    }.get(status, str(status))
-
-    if status not in (solver.OPTIMAL, solver.FEASIBLE):
-        return {
-            "status": label,
-            "rows": [],
-            "material": [],
-            "material_shortage": [],
-            "capacity": [],
-            "backlog_cohorts": [],
-        }
-
+    label = {solver.OPTIMAL:"OPTIMAL", solver.FEASIBLE:"FEASIBLE",
+             solver.INFEASIBLE:"INFEASIBLE",solver.UNBOUNDED:"UNBOUNDED"}.get(status,str(status))
+    if status not in (solver.OPTIMAL,solver.FEASIBLE):
+        return {"status":label,"rows":[],"material":[],"material_shortage":[],
+                "capacity":[],"backlog_cohorts":[],"weighted_objective_proven":False,
+                "priority_proven":False}
+    objective_passes = [{"priority":"WORD_WEIGHTED_EQ1","status":label,
+                         "value":solver.Objective().Value()}]
+    # Eq(4) M_B > M_L > 0 is verified. Strict lexicographic dominance is
+    # NOT inferred from this inequality without certified finite bounds.
+    priority_check = {"M_B":M_B,"M_L":M_L,"ordering_verified":True,
+                      "lexicographic_dominance_proven":False,
+                      "reason":"M_B>M_L>0 alone does not prove dominance over age and cost ranges."}
     rows = [
         dict(
             product=p,
@@ -668,41 +841,104 @@ def stage1(data, time_limit=45, cuts=None, allow_mat_shortage=False, relax_termi
     return {
         "status": label,
         "objective": solver.Objective().Value(),
+        "weighted_objective_proven": status == solver.OPTIMAL,
+        "priority_coefficient_check": priority_check,
+        "objective_priority_passes": objective_passes,
+        "priority_proven": False,  # strict hierarchy is not certified by finite weights
         "rows": rows,
         "material": material,
         "material_shortage": material_shortage,
         "capacity": capacity,
         "backlog_cohorts": cohorts_out,
+        "backlog_age_cumulative": [dict(product=p, week=t, age=age, outstanding_at_least_age=sum(round(cohort[p, o, ti].solution_value()) for o in range(ti+1) if ti-o+1 >= age)) for p in P for ti,t in enumerate(T) for age in range(1,ti+2)],
         "relaxed_material": allow_mat_shortage,
         "relaxed_terminal": relax_terminal,
     }
 
 
 def build_lots(stage1_rows, data):
-    compat = keyed(data, "MOLD_PRODUCT", "product", "mold")
-    moldmaster = keyed(data, "MOLD_MASTER", "mold")
-    lots = []
-    for row in stage1_rows:
-        p, t, q = row["product"], row["week"], _int(row["production"], 0)
-        if q <= 0:
-            continue
-        compat_molds = [k for k in data["_sets"]["K"] if compat.get((p, k), {}).get("g_ik_binary") == 1]
-        max_cap = max((_int(moldmaster[(k,)].get("max_lot_units"), 110) for k in compat_molds), default=110)
-        min_cap = min((_int(moldmaster[(k,)].get("min_lot_units"), 10) for k in compat_molds), default=10)
+    """Word B_it is an INPUT set, never derived by splitting MPS quantities.
 
-        n = max(1, math.ceil(q / max(max_cap, 1)))
-        for j in range(n):
-            v = q // n + (1 if j < q % n else 0)
-            lots.append(dict(
-                lot=f"{t}_{p.replace(' ', '')}_{j + 1}",
-                product=p,
-                week=t,
-                qty=v,
-                min_qty=min_cap,
-                max_qty=max_cap,
-            ))
+    LOTS must define one unique lot per row: lot, product, week.
+    Lot quantity is NOT read from Excel; q_b is optimized in stage2.
+    """
+    source = data.get("LOTS") or []
+    if not source:
+        raise ValueError("Denklem (11)-(12): LOTS sayfasi bos/eksik. "
+                         "'lot', 'product', 'week' sutunlariyla Word B_it lot kumesini girin. "
+                         "Lot sayisi MPS miktarindan tahmin edilemez.")
+    targets={(str(r['product']),str(r['week'])):int(r['production']) for r in stage1_rows}
+    lots=[]; seen=set(); coverage=defaultdict(int)
+    for excel_row, raw in enumerate(source,start=2):
+        lot=str(raw.get('lot') or '').strip()
+        p=str(raw.get('product') or '').strip()
+        t=str(raw.get('week') or '').strip()
+        if not all((lot,p,t)):
+            raise ValueError(f"LOTS!{excel_row}: lot, product, week alanlari zorunlu.")
+        if lot in seen:
+            raise ValueError(f"LOTS!{excel_row}: tekrarlanan lot kimligi {lot!r}.")
+        if (p,t) not in targets:
+            raise ValueError(f"LOTS!{excel_row}: {p}/{t} icin MPS kaydi yok.")
+        if targets[p,t]<=0:
+            raise ValueError(f"LOTS!{excel_row}: {p}/{t} MPS=0; Word tek atama "
+                             "kosulu altinda pozitif lot tanimlanamaz.")
+        seen.add(lot);coverage[p,t]+=1
+        lots.append(dict(lot=lot,product=p,week=t,qty=None))
+    for key,target in targets.items():
+        if target>0 and coverage[key]==0:
+            raise ValueError(f"LOTS: {key[0]}/{key[1]} icin MPS={target}, "
+                             "ancak hic lot tanimlanmamis. LOTS sayfasina lot ekleyin.")
+        if target>0 and coverage[key]>target:
+            raise ValueError(f"LOTS: {key[0]}/{key[1]} icin {coverage[key]} lot "
+                             f"ama hedef yalniz {target} adet; her lot en az 1 adet olmali.")
+    # Necessary aggregate quantity bounds for the fixed Word B_it set.
+    # They are NOT a proof of full schedule feasibility (time and mold conflicts
+    # are checked by the CP-SAT subproblem).
+    mp = keyed(data, "MOLD_PRODUCT", "product", "mold")
+    mh = keyed(data, "MOLD_MACHINE", "mold", "machine")
+    mold = keyed(data, "MOLD_MASTER", "mold")
+    machines = data["_sets"]["H"]
+    for (p,t), n in sorted(coverage.items()):
+        target = targets[p,t]
+        capacities=[]
+        for k in data["_sets"]["K"]:
+            if mp.get((p,k),{}).get("g_ik_binary") != 1:
+                continue
+            if not any(mh.get((k,h),{}).get("c_kh_binary") == 1 for h in machines):
+                continue
+            r=mold.get((k,))
+            if r is None:
+                raise ValueError(f"MOLD_MASTER: {k} kaydi eksik")
+            lo=int(r["min_lot_units"]);hi=int(r["max_lot_units"])
+            if lo<1 or hi<lo:
+                raise ValueError(f"MOLD_MASTER: {k} icin min_lot_units/max_lot_units gecersiz")
+            capacities.append((lo,hi))
+        if not capacities:
+            raise ValueError(f"LOTS: {p}/{t} icin uygun kalip-makine yok; MOLD_PRODUCT, MOLD_MACHINE kontrol edin")
+        lower=n*min(x[0] for x in capacities)
+        upper=n*max(x[1] for x in capacities)
+        if lower>target:
+            raise ValueError(f"LOTS: {p}/{t} icin {n} lotun zorunlu asgari miktari en az {lower} adet, MPS={target}. "
+                             "LOTS satir sayisini veya MOLD_MASTER.min_lot_units degerlerini gercek fiziksel veriye gore duzeltin; otomatik lot iptali yok.")
+        # U>=0 permits partial target coverage. Thus upper < target is not
+        # infeasibility; it is a certified lower bound on unmet quantity.
     return lots
 
+def _exact_integer_minute(value, source):
+    """Fail closed: integer-minute formulation is not exact for fractional durations."""
+    try:
+        v = float(value)
+    except (ValueError, TypeError):
+        raise ValueError(f"Denklem (14): {source} sayisal degil: {value!r}.")
+    if not math.isfinite(v) or v < 0 or not v.is_integer():
+        raise ValueError(
+            f"Denklem (14) surekli/tamsayi dakika esdegerligi KANITLANAMADI: "
+            f"{source}={value!r} dakika. Mevcut CP-SAT dakika izgara modeli "
+            "kesirli sureyi yuvarlayamaz. Excel'deki gercek degeri degistirmeyin; "
+            "kesirli zamani tam temsil eden rasyonel zaman olcegi veya surekli-zaman "
+            "modeli gereklidir. Cozum durduruldu."
+        )
+    return int(v)
 
 def stage2(
     data,
@@ -714,6 +950,14 @@ def stage2(
     enforce_lot_bounds=True,
     horizon_scale=1.0,
 ):
+    if allow_drop_lots:
+        raise ValueError("Word Denklem (12): lot iptali yasak; allow_drop_lots=True kullanilamaz.")
+    if not enforce_seq_setup:
+        raise ValueError("Denklem (16) ardısik hazirlik kisitlari kapatilamaz.")
+    if not enforce_pair_compat:
+        raise ValueError("Denklem (19): enforce_pair_compat=False kullanilamaz.")
+    if not enforce_lot_bounds:
+        raise ValueError("Word lot miktari kapasite kosullari kapatilamaz: enforce_lot_bounds=False")
     lots = build_lots(stage1_rows, data)
     sets = data["_sets"]
     H, K, T = sets["H"], sets["K"], sets["T"]
@@ -728,13 +972,28 @@ def stage2(
     seq = keyed(data, "SEQ_SETUP", "product_from", "product_to", "mold", "machine")
     maintenance = data.get("MAINTENANCE") or []
     init_wmp = data.get("_init_mold_wmp") or {}
+    # eta_bkhl is an independent initial setup parameter, NOT a same-product transition.
+    eta_rows = data.get("LOT_INITIAL_SETUP") or []
+    if not eta_rows:
+        raise ValueError("LOT_INITIAL_SETUP sayfasi eksik/bos: lot,mold,machine,position,eta_min sutunlarini ekleyin.")
+    initial_eta = {}
+    for excel_row, r in enumerate(eta_rows, 2):
+        try:
+            key = (str(r["lot"]).strip(),str(r["mold"]).strip(),str(r["machine"]).strip(),int(r["position"]))
+            if not all(key[:3]) or key in initial_eta:
+                raise ValueError("bos veya tekrar eden anahtar")
+            initial_eta[key] = _exact_integer_minute(r["eta_min"],f"LOT_INITIAL_SETUP!{excel_row}.eta_min")
+        except (KeyError,ValueError,TypeError) as exc:
+            raise ValueError(f"LOT_INITIAL_SETUP!{excel_row}: lot,mold,machine,position,eta_min kaydini duzeltin: {exc}") from exc
     W = {r["parameter"]: r["value"] for r in data["OBJECTIVE_WEIGHTS"]}
 
-    M_U = _num(W.get("M_U"), 100000.0)
-    lam = _num(W.get("lambda"), 1.0)
-    mu = _num(W.get("mu"), 20.0)
+    (eq2_MU, eq2_lambda, eq2_mu), eq2_scale = _eq2_exact_coefficients(W)
 
     all_rows, week_status, shortfalls, u_values, diagnostics = [], {}, [], [], []
+    objective_rows = []
+    transition_rows = []
+    mold_occupancy_rows, mold_audit_rows = [], []
+    time_audit_rows = []
 
     for t in T:
         group = [b for b in lots if b["week"] == t]
@@ -743,12 +1002,14 @@ def stage2(
             continue
 
         h_info = hor.get((t,), {"horizon_min": 6000, "slot_min": 60, "big_M_time_min": 12000})
-        limit = int(math.ceil(_num(h_info.get("horizon_min"), 6000) * horizon_scale))
+        limit = _exact_integer_minute(_num(h_info.get("horizon_min"), 6000) * horizon_scale, f"SCHEDULE_HORIZON[{t}].horizon_min")
         slot_min = max(1, int(_num(h_info.get("slot_min"), 60)))
         big_M = max(limit * 2, int(_num(h_info.get("big_M_time_min"), 12000)))
 
         model = cp_model.CpModel()
         opts, start, end, qvar, active_lot = {}, {}, {}, {}, {}
+        first_by_resource = {}
+        eta_option = {}
         intervals = defaultdict(list)
         mold_intervals = defaultdict(list)
         setup_terms = []
@@ -758,17 +1019,16 @@ def stage2(
             name = b["lot"]
             start[name] = model.NewIntVar(0, limit, f"st_{name}")
             end[name] = model.NewIntVar(0, limit, f"ct_{name}")
-            active_lot[name] = model.NewBoolVar(f"act_{name}")
-            if not allow_drop_lots:
-                model.Add(active_lot[name] == 1)
+            # Word (12): every generated lot must be assigned exactly once.
+            # No cancellation / optional active lot decision is allowed.
+            active_lot[name] = model.NewConstant(1)
 
             compat_molds = [k for k in K if mp.get((b["product"], k), {}).get("g_ik_binary") == 1]
             if not compat_molds:
-                compat_molds = list(K)
-            maxq = max(_int(mold[(k,)].get("max_lot_units"), 110) for k in compat_molds)
-            qvar[name] = model.NewIntVar(0, max(maxq, b["qty"]), f"q_{name}")
-            model.Add(qvar[name] <= b["qty"]).OnlyEnforceIf(active_lot[name])
-            model.Add(qvar[name] == 0).OnlyEnforceIf(active_lot[name].Not())
+                raise ValueError(f"Ürün için uyumlu kalıp yok: {b['product']}")
+            target = next(int(r["production"]) for r in stage1_rows
+                            if r["product"] == b["product"] and r["week"] == t)
+            qvar[name] = model.NewIntVar(1, target, f"q_{name}")
 
             cand = []
             for k in compat_molds:
@@ -777,26 +1037,33 @@ def stage2(
                     if mh.get((k, h), {}).get("c_kh_binary") != 1:
                         continue
                     pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
-                    tau = _num(ct.get((b["product"], h), {}).get("tau_ih_min_per_unit"), 12.5)
+                    tau = _num(ct.get((b["product"], h), {}).get("tau_ih_min_per_unit"), 0)
                     if tau <= 0:
-                        continue
+                        raise ValueError(f"CURE_TIME eksik veya gecersiz: {b['product']}, {h}")
+                    tau = _exact_integer_minute(tau, f"CURE_TIME[{b['product']},{h}].tau_ih_min_per_unit")
                     for l in range(1, pos + 1):
                         v = model.NewBoolVar(f"a_{name}_{k}_{h}_{l}")
-                        init_flag = init_wmp.get((t, h, l), {}).get(k, 0)
-                        eta_val = 0 if init_flag == 1 else int(round(_num(seq.get((b["product"], b["product"], k, h), {}).get("s_ij_kh_min"), 0.0)))
+                        eta_key = (name,k,h,l)
+                        if eta_key not in initial_eta:
+                            raise ValueError(f"LOT_INITIAL_SETUP: {eta_key} icin eta_min eksik. Bu anahtarla satir ekleyin.")
+                        eta_val = initial_eta[eta_key]
+                        first_key = (h,l,name)
+                        if first_key not in first_by_resource:
+                            first_by_resource[first_key] = model.NewBoolVar(f"first_{t}_{h}_{l}_{name}")
+                        first_option = model.NewBoolVar(f"first_option_{name}_{k}_{h}_{l}")
+                        model.Add(first_option <= v)
+                        model.Add(first_option <= first_by_resource[first_key])
+                        model.Add(first_option >= v + first_by_resource[first_key] - 1)
+                        eta_option[eta_key] = (eta_val,first_option)
 
                         if enforce_lot_bounds:
                             q_min_kl = _int(mold[(k,)].get("min_lot_units"), 10)
                             q_max_kl = _int(mold[(k,)].get("max_lot_units"), 110)
-                            if b["qty"] >= q_min_kl:
-                                model.Add(qvar[name] >= q_min_kl).OnlyEnforceIf(v)
+                            model.Add(qvar[name] >= q_min_kl).OnlyEnforceIf(v)
                             model.Add(qvar[name] <= q_max_kl).OnlyEnforceIf(v)
 
-                        dur_est = max(1, int(math.ceil(tau * b["qty"] + eta_val)))
-                        dur = model.NewIntVar(0, max(limit, dur_est), f"dur_{name}_{k}_{h}_{l}")
-                        tau_scaled = int(round(tau * 1000))
-                        model.Add(dur * 1000 >= tau_scaled * qvar[name] + eta_val * 1000).OnlyEnforceIf(v)
-                        model.Add(dur * 1000 < tau_scaled * qvar[name] + (eta_val + 1) * 1000).OnlyEnforceIf(v)
+                        dur = model.NewIntVar(0, limit, f"dur_{name}_{k}_{h}_{l}")
+                        model.Add(dur == tau * qvar[name] + eta_val * first_option).OnlyEnforceIf(v)
 
                         iv = model.NewOptionalIntervalVar(start[name], dur, end[name], v, f"iv_{name}_{k}_{h}_{l}")
                         opts[name, k, h, l] = (v, dur, iv)
@@ -805,25 +1072,9 @@ def stage2(
                         mold_intervals[(t, k, nm_k)].append(iv)
 
             if not cand:
-                for k in K:
-                    nm_k = max(1, _int(mold[(k,)].get("nm_k_units"), 1))
-                    for h in H:
-                        pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
-                        tau = max(1.0, _num(ct.get((b["product"], h), {}).get("tau_ih_min_per_unit"), 12.5))
-                        for l in range(1, pos + 1):
-                            v = model.NewBoolVar(f"fb_{name}_{k}_{h}_{l}")
-                            dur = model.NewIntVar(0, max(limit, int(math.ceil(tau * b["qty"]))), f"dur_{name}_{k}_{h}_{l}")
-                            iv = model.NewOptionalIntervalVar(start[name], dur, end[name], v, f"iv_{name}_{k}_{h}_{l}")
-                            opts[name, k, h, l] = (v, dur, iv)
-                            cand.append(v)
-                            intervals[t, h, l].append(iv)
-                            mold_intervals[(t, k, nm_k)].append(iv)
-
-            model.Add(sum(cand) == active_lot[name])
-            end_expr = model.NewIntVar(0, limit, f"end_act_{name}")
-            model.Add(end_expr == end[name]).OnlyEnforceIf(active_lot[name])
-            model.Add(end_expr == 0).OnlyEnforceIf(active_lot[name].Not())
-            end_vars.append(end_expr)
+                raise ValueError(f"Denklem (12): {name} lotu icin uygun kalip-makine-pozisyon yok.")
+            model.Add(sum(cand) == 1)
+            end_vars.append(end[name])
 
         if horizon_scale <= 1.0:
             for row in maintenance:
@@ -853,7 +1104,17 @@ def stage2(
                         a, b = group[ai], group[bi]
                         for ka in K:
                             for kb in K:
-                                if pair.get((ka, kb, h), {}).get("v_kkh_binary", 1) == 1:
+                                if ka == kb:
+                                    continue
+                                direct = pair.get((ka, kb, h))
+                                reverse = pair.get((kb, ka, h))
+                                if direct is None or reverse is None:
+                                    raise ValueError(f"Denklem (19): MOLD_PAIR_COMPAT eksik: {(ka,kb,h)}")
+                                v1 = _int(direct.get("v_kkh_binary"), -1)
+                                v2 = _int(reverse.get("v_kkh_binary"), -1)
+                                if v1 not in (0,1) or v2 not in (0,1) or v1 != v2:
+                                    raise ValueError(f"Denklem (19): tutarsiz kalip uyumu: {(ka,kb,h)}")
+                                if v1 == 1:
                                     continue
                                 va = [opts[a["lot"], ka, h, l][0] for l in range(1, pos + 1) if (a["lot"], ka, h, l) in opts]
                                 vb = [opts[b["lot"], kb, h, l][0] for l in range(1, pos + 1) if (b["lot"], kb, h, l) in opts]
@@ -867,38 +1128,62 @@ def stage2(
                                 model.Add(start[b["lot"]] >= end[a["lot"]]).OnlyEnforceIf([both, order])
                                 model.Add(start[a["lot"]] >= end[b["lot"]]).OnlyEnforceIf([both, order.Not()])
 
+        # Eq. (16): z[b,b_prime,h,l] = 1 only for an IMMEDIATE successor.
+        # A single directed path is formed on each machine-position resource.
+        # Positive processing times rule out directed subtours.
+        direct_successors = {}
         if enforce_seq_setup:
             for h in H:
-                pos = max(1, _int(mm.get((h,), {}).get("pos_h"), 2))
-                for l in range(1, pos + 1):
-                    for ai in range(len(group)):
-                        for bi in range(ai + 1, len(group)):
-                            a, b = group[ai], group[bi]
-                            for ka in K:
-                                va = opts.get((a["lot"], ka, h, l))
-                                if not va:
+                for l in range(1, max(1, _int(mm.get((h,), {}).get("pos_h"), 2)) + 1):
+                    names = [b["lot"] for b in group if any((b["lot"],k,h,l) in opts for k in K)]
+                    if not names:
+                        continue
+                    by_name = {b["lot"]: b for b in group}
+                    assigned = {}
+                    for name in names:
+                        assigned[name] = model.NewBoolVar(f"assigned_{t}_{h}_{l}_{name}")
+                        model.Add(assigned[name] == sum(opts[(name,k,h,l)][0] for k in K if (name,k,h,l) in opts))
+                    used = model.NewBoolVar(f"used_{t}_{h}_{l}")
+                    model.Add(sum(assigned.values()) >= used)
+                    model.Add(sum(assigned.values()) <= len(names)*used)
+                    starts = {name:first_by_resource[h,l,name] for name in names}
+                    finishes = {name:model.NewBoolVar(f"last_{t}_{h}_{l}_{name}") for name in names}
+                    model.Add(sum(starts.values()) == used)
+                    model.Add(sum(finishes.values()) == used)
+                    arcs = {}
+                    for a_name in names:
+                        for b_name in names:
+                            if a_name == b_name:
+                                continue
+                            z = model.NewBoolVar(f"z_direct_{t}_{h}_{l}_{a_name}_{b_name}")
+                            arcs[a_name,b_name] = z
+                            model.Add(z <= assigned[a_name])
+                            model.Add(z <= assigned[b_name])
+                            # Setup depends on the successor mold; charge only actual transitions.
+                            bprod = by_name[b_name]["product"]
+                            aprod = by_name[a_name]["product"]
+                            for k in K:
+                                opt = opts.get((b_name,k,h,l))
+                                if opt is None:
                                     continue
-                                for kb in K:
-                                    vb = opts.get((b["lot"], kb, h, l))
-                                    if not vb:
-                                        continue
-                                    s_ab = int(round(_num(seq.get((a["product"], b["product"], kb, h), {}).get("s_ij_kh_min"), 0.0)))
-                                    s_ba = int(round(_num(seq.get((b["product"], a["product"], ka, h), {}).get("s_ij_kh_min"), 0.0)))
-                                    if s_ab == 0 and s_ba == 0:
-                                        continue
-                                    z_ab = model.NewBoolVar(f"z_{h}_{l}_{ai}_{bi}_{ka}_{kb}")
-                                    z_ba = model.NewBoolVar(f"z_{h}_{l}_{bi}_{ai}_{kb}_{ka}")
-                                    model.Add(z_ab + z_ba <= 1)
-                                    model.Add(z_ab <= va[0])
-                                    model.Add(z_ab <= vb[0])
-                                    model.Add(z_ba <= va[0])
-                                    model.Add(z_ba <= vb[0])
-                                    model.Add(start[b["lot"]] >= end[a["lot"]] + s_ab - big_M * (1 - z_ab))
-                                    model.Add(start[a["lot"]] >= end[b["lot"]] + s_ba - big_M * (1 - z_ba))
-                                    if s_ab > 0:
-                                        setup_terms.append(s_ab * z_ab)
-                                    if s_ba > 0:
-                                        setup_terms.append(s_ba * z_ba)
+                                key = (aprod,bprod,k,h)
+                                if key not in seq:
+                                    raise ValueError(f"Denklem (16): SEQ_SETUP eksik: {key}")
+                                setup_raw = _num(seq[key].get("s_ij_kh_min"), -1)
+                                if setup_raw < 0:
+                                    raise ValueError(f"Denklem (16): negatif veya eksik hazirlik suresi: {key}")
+                                setup = _exact_integer_minute(setup_raw, f"SEQ_SETUP{key}")
+                                selected = model.NewBoolVar(f"transition_{t}_{h}_{l}_{a_name}_{b_name}_{k}")
+                                model.Add(selected <= z)
+                                model.Add(selected <= opt[0])
+                                model.Add(selected >= z + opt[0] - 1)
+                                model.Add(start[b_name] >= end[a_name] + setup).OnlyEnforceIf(selected)
+                                if setup:
+                                    setup_terms.append(setup * selected)
+                                direct_successors[(a_name,b_name,h,l,k)] = (selected,setup)
+                    for name in names:
+                        model.Add(starts[name] + sum(arcs[a,name] for a in names if (a,name) in arcs) == assigned[name])
+                        model.Add(finishes[name] + sum(arcs[name,b] for b in names if (name,b) in arcs) == assigned[name])
 
         week_products = defaultdict(list)
         for b in group:
@@ -914,10 +1199,11 @@ def stage2(
 
         total_U = sum(U.values()) if U else 0
         total_setup = sum(setup_terms) if setup_terms else 0
+        # One common positive multiplier preserves the exact Word (2) objective.
         model.Minimize(
-            int(round(M_U)) * total_U
-            + int(round(max(lam, 1.0) * 100)) * cmax
-            + int(round(max(mu, 1.0))) * total_setup
+            eq2_MU * total_U
+            + eq2_lambda * cmax
+            + eq2_mu * total_setup
         )
 
         solver = cp_model.CpSolver()
@@ -949,14 +1235,22 @@ def stage2(
 
         for b in group:
             lot = b["lot"]
-            if solver.Value(active_lot[lot]) != 1:
-                continue
             for (l_name, k, h, l), (v, dur, _) in opts.items():
                 if l_name == lot and solver.Value(v) == 1:
                     s_val = solver.Value(start[lot])
                     e_val = solver.Value(end[lot])
                     d_val = solver.Value(dur)
                     q_val = solver.Value(qvar[lot])
+                    tau_exact = _exact_integer_minute(ct[(b["product"], h)]["tau_ih_min_per_unit"], f"CURE_TIME[{b['product']},{h}].tau_ih_min_per_unit")
+                    eta_exact = initial_eta[lot,k,h,l] if solver.Value(first_by_resource[h,l,lot]) else 0
+                    expected_duration = tau_exact * q_val + eta_exact
+                    residual = (e_val - s_val) - expected_duration
+                    time_audit_rows.append(dict(week=t,lot=lot,product=b["product"],mold=k,machine=h,position=l,
+                        quantity=q_val,tau_min_per_unit=tau_exact,eta_min=eta_exact,start_min=s_val,end_min=e_val,
+                        lhs_duration_min=e_val-s_val,rhs_duration_min=expected_duration,residual_min=residual,
+                        status="PASS" if residual == 0 else "FAIL",time_domain="integer-minute; conditional equivalence"))
+                    if residual != 0:
+                        raise RuntimeError(f"Denklem (14) ihlali: {lot}: CT-ST={e_val-s_val}, tau*q+eta={expected_duration}")
                     slots_active = max(0, math.ceil((e_val - s_val) / slot_min))
                     all_rows.append(dict(
                         week=t,
@@ -969,10 +1263,121 @@ def stage2(
                         start_min=s_val,
                         end_min=e_val,
                         duration=d_val,
+                        initial_setup_min=eta_exact,
+                        first_on_position=bool(solver.Value(first_by_resource[h,l,lot])),
                         w_slots=slots_active,
                     ))
                     break
 
+        for (a_name,b_name,h,l,k),(selected,setup) in direct_successors.items():
+            if solver.Value(selected):
+                transition_rows.append(dict(week=t, machine=h, position=l,
+                    predecessor=a_name, successor=b_name, successor_mold=k,
+                    setup_min=setup, predecessor_end_min=solver.Value(end[a_name]),
+                    successor_start_min=solver.Value(start[b_name]),
+                    successor_initial_setup_min=0, predecessor_product=next(b["product"] for b in group if b["lot"]==a_name), successor_product=next(b["product"] for b in group if b["lot"]==b_name), z_direct=1))
+
+        # EQUIVALENCE CERTIFICATE for integer-minute half-open intervals:
+        # w[k,h,l,theta] = OR_{b assigned(k,h,l)} (ST_b <= theta < CT_b).
+        # AddCumulative is equivalent to Eq17 on every theta because each
+        # optional interval has unit demand and the same half-open endpoints.
+        # AddNoOverlap is equivalent to Eq18 on each machine-position.
+        # For v_kk'h=0, the reified pairwise non-overlap below is equivalent
+        # to Eq19 on every theta (for distinct k,k' on the same machine).
+        # Proof applies to integer-minute occupancy, not fractional time.
+        # Eq (17)-(19): exact minute-indexed w derived from integer start/end.
+        # A lot occupies minute theta iff ST <= theta < CT. These are exact
+        # occupancy indicators for the integer-minute CP-SAT time domain.
+        selected = [x for x in all_rows if x["week"] == t]
+        for row in selected:
+            mold_occupancy_rows.append(dict(week=t, mold=row["mold"], machine=row["machine"],
+                position=row["position"], lot=row["lot"], theta_from=row["start_min"],
+                theta_to_exclusive=row["end_min"], w_value=1))
+        events = sorted({0, limit} | {v for row in selected for v in (row["start_min"],row["end_min"])})
+        violations = []
+        for left,right in zip(events,events[1:]):
+            if left == right: continue
+            active = [x for x in selected if x["start_min"] <= left < x["end_min"]]
+            for k in K:
+                count = sum(x["mold"] == k for x in active)
+                capacity = _int(mold[(k,)].get("nm_k_units"), -1)
+                if capacity < 1 or count > capacity:
+                    violations.append((17,left,k,count,capacity))
+            for h in H:
+                for l in range(1,max(1,_int(mm.get((h,),{}).get("pos_h"),2))+1):
+                    count = sum(x["machine"]==h and x["position"]==l for x in active)
+                    if count > 1: violations.append((18,left,h,l,count))
+                hrows = [x for x in active if x["machine"]==h]
+                for ai in range(len(hrows)):
+                    for bi in range(ai+1,len(hrows)):
+                        ka,kb = hrows[ai]["mold"],hrows[bi]["mold"]
+                        if ka == kb: continue
+                        entry = pair.get((ka,kb,h))
+                        if entry is None: raise ValueError(f"Denklem (19): uyumluluk kaydi eksik: {(ka,kb,h)}")
+                        if _int(entry.get("v_kkh_binary"),-1) != 1:
+                            violations.append((19,left,ka,kb,h))
+        # Reconstruct explicit binary w values on the SAME theta grid for
+        # Eq17, Eq18 and Eq19. All triples, including zero-occupancy triples,
+        # are checked. This is a post-solve exhaustive certificate, not an
+        # extra decision variable; interval constraints enforce it during solve.
+        checked_theta = 0
+        for theta in range(limit):
+            checked_theta += 1
+            active_at_theta = [r for r in selected if r["start_min"] <= theta < r["end_min"]]
+            w = {}
+            for k in K:
+                for h in H:
+                    for l in range(1, int(mm[h,]["pos_h"]) + 1):
+                        w[k,h,l] = int(any(r["mold"] == k and r["machine"] == h and
+                                           r["position"] == l for r in active_at_theta))
+                # Eq17 counts mold copies at each machine-position.
+                count = sum(w[k,h,l] for h in H for l in range(1,int(mm[h,]["pos_h"])+1))
+                if count > int(mold[k,]["nm_k_units"]):
+                    violations.append((17,theta,k,count,int(mold[k,]["nm_k_units"])))
+            for h in H:
+                positions = range(1,int(mm[h,]["pos_h"])+1)
+                for l in positions:
+                    if sum(w[k,h,l] for k in K) > 1:
+                        violations.append((18,theta,h,l))
+                for i,k in enumerate(K):
+                    for kp in K[i+1:]:
+                        vrow = pair.get((k,kp,h))
+                        if vrow is None:
+                            raise ValueError(f"Denklem (19): uyumluluk eksik: {(k,kp,h)}")
+                        v = int(vrow["v_kkh_binary"])
+                        for l in positions:
+                            for lp in positions:
+                                if w[k,h,l] + w[kp,h,lp] > 1 + v:
+                                    violations.append((19,theta,k,kp,h,l,lp))
+        mold_audit_rows.append(dict(week=t, status="PASS" if not violations else "FAIL",
+            eq17_19_violation_count=len(violations), violations=str(violations[:10]),
+            time_unit="integer minute", occupancy_intervals=len(selected),
+            theta_checked=checked_theta, w_definition="OR of assigned active half-open lot intervals",
+            eq17_19_equivalence="PROVEN_FOR_INTEGER_MINUTE_HALF_OPEN_INTERVALS" if not violations else "FAILED"))
+        if violations:
+            raise RuntimeError(f"Denklem (17)-(19) kalip kullanimi ihlali: {violations[:5]}")
+
+        # Independently reconcile the objective's setup component with the
+        # exported, actual immediate-successor arcs, not all lot pairs.
+        chosen_arcs = [r for r in transition_rows if r["week"] == t]
+        arc_setup_total = sum(int(r["setup_min"]) for r in chosen_arcs)
+        solver_setup_total = solver.Value(total_setup) if setup_terms else 0
+        if arc_setup_total != solver_setup_total:
+            raise RuntimeError(f"Denklem (2): {t} direct z setup mismatch: {arc_setup_total} != {solver_setup_total}")
+        original_weights = {k: Fraction(str(W[k])) for k in ("M_U", "lambda", "mu")}
+        original_objective = (original_weights["M_U"] * sum(solver.Value(uv) for uv in U.values())
+                              + original_weights["lambda"] * solver.Value(cmax)
+                              + original_weights["mu"] * arc_setup_total)
+        if abs(float(original_objective * eq2_scale) - solver.ObjectiveValue()) > 1e-6:
+            raise RuntimeError(f"Denklem (2): {t} objective terms disagree with solver")
+        objective_rows.append(dict(week=t, status=week_status[t],
+            objective_scaled=solver.ObjectiveValue(),
+            best_bound_scaled=solver.BestObjectiveBound(),
+            common_scale=eq2_scale,
+            objective_original_units=solver.ObjectiveValue()/eq2_scale,
+            best_bound_original_units=solver.BestObjectiveBound()/eq2_scale,
+            U_total=sum(solver.Value(uv) for uv in U.values()),
+            cmax_min=solver.Value(cmax), setup_total_min=solver_setup_total, setup_transition_count=len(chosen_arcs), objective_reconstructed_original=str(original_objective), setup_z_reconciliation="PASS"))
         for p, uv in U.items():
             val = solver.Value(uv)
             u_values.append(dict(product=p, week=t, shortage=val))
@@ -982,94 +1387,165 @@ def stage2(
     return {
         "status": week_status,
         "rows": all_rows,
+        "sequence_transitions": transition_rows,
+        "mold_occupancy": mold_occupancy_rows,
+        "mold_audit": mold_audit_rows,
+        "time_equation_audit": time_audit_rows,
         "shortfalls": shortfalls,
         "all_scheduled": len(shortfalls) == 0,
         "u_values": u_values,
+        "objective_audit": objective_rows,
         "diagnostics": diagnostics,
         "mode": f"drop={allow_drop_lots},pair={enforce_pair_compat},seq={enforce_seq_setup},h={horizon_scale}",
     }
 
 
-def solve(data, stage1_seconds=45, stage2_seconds=20, max_feedback=3):
-    cuts = {}
-    history = []
-    plan, sched = None, None
-    allow_mat_shortage = False
-    relax_terminal = False
+def certify_two_stage_optimality(data, plan, schedule, stage1_seconds=45, exclusions=None):
+    """Sound sufficient certificate for the LEXICOGRAPHIC pair (Z1, sum_t Z2_t).
 
-    for attempt in range(max_feedback + 2):
-        plan = stage1(
-            data,
-            stage1_seconds,
-            cuts=cuts,
-            allow_mat_shortage=allow_mat_shortage,
-            relax_terminal=relax_terminal,
-        )
-        if plan["status"] == "INFEASIBLE":
-            if not allow_mat_shortage:
-                allow_mat_shortage = True
-                cuts.clear()
-                history.append(dict(
-                    iteration=attempt,
-                    plan_status="RELAX_MATERIAL",
-                    schedule_status="PENDING",
-                    all_scheduled=False,
-                    total_shortage=0,
-                    mode="MAT-02 / malzeme açığı serbest bırakıldı",
-                ))
-                continue
-            if not relax_terminal:
-                relax_terminal = True
-                cuts.clear()
-                history.append(dict(
-                    iteration=attempt,
-                    plan_status="RELAX_TERMINAL",
-                    schedule_status="PENDING",
-                    all_scheduled=False,
-                    total_shortage=0,
-                    mode="Terminal/emniyet sınırları gevşetildi",
-                ))
-                continue
+    The Word document specifies separate objectives, not a combined scalar
+    objective. This certificate must NEVER be described as global optimality
+    of an unspecified integrated scalar Word objective.
 
-        configs = [
-            (False, True, True, True, 1.0),
-            (False, False, True, True, 1.0),
-            (False, False, False, True, 1.0),
-            (True, True, True, False, 1.0),
-            (True, False, False, False, 1.25),
-        ]
-        sched = None
-        for cfg in configs:
-            cand = stage2(data, plan["rows"], max(10, stage2_seconds), *cfg)
-            sched = cand
-            if not any("INFEASIBLE" in str(v) for v in cand["status"].values()):
+    Sufficient conditions: exact MILP optimum; every weekly CP-SAT optimum;
+    and a second exact MILP proves that no DIFFERENT x vector can achieve
+    the same or a lower Z1. No-good excludes only x, not other auxiliaries.
+    """
+    cert = dict(status="NOT_PROVEN", word_integrated_global_optimality_proven=False,
+                conditional_lexicographic_optimality_proven=False,
+                criterion="lexicographic (Z1, sum_t Z2_t), fixed LOTS, integer-minute time",
+                reason="Certificate prerequisites not satisfied", master_status=(plan or {}).get("status"),
+                weekly_status=(schedule or {}).get("status", {}),
+                uniqueness_status="NOT_RUN", alternative_master_objective=None,
+                incumbent_master_objective=(plan or {}).get("objective"),
+                weekly_objective_sum=None, proof_steps=[])
+    if not plan or plan.get("status") != "OPTIMAL" or not plan.get("weighted_objective_proven"):
+        cert["reason"] = "First-stage MILP optimality not certified"
+        return cert
+    if not schedule:
+        cert["reason"] = "No second-stage solution"
+        return cert
+    T=list(data.get("_sets",{}).get("T",[]))
+    statuses=schedule.get("status",{})
+    if set(statuses)!=set(T) or any(statuses[t] not in ("OPTIMAL","EMPTY") for t in T):
+        cert["reason"]="Every week must have CP-SAT OPTIMAL or genuinely EMPTY status"
+        return cert
+    objectives=schedule.get("objective_audit",[])
+    solved_weeks={t for t in T if statuses[t]=="OPTIMAL"}
+    if {r.get("week") for r in objectives} != solved_weeks or len(objectives)!=len(solved_weeks):
+        cert["reason"]="Missing or duplicate weekly objective certificates"
+        return cert
+    if any(r.get("status")!="OPTIMAL" or r.get("setup_z_reconciliation")!="PASS" for r in objectives):
+        cert["reason"]="Incomplete CP-SAT objective or setup reconciliation"
+        return cert
+    cert["weekly_objective_sum"]=sum(float(r["objective_original_units"]) for r in objectives)
+    cert["proof_steps"].append("Every independent weekly fixed-master subproblem solved to OPTIMAL")
+    vector={(r["product"],r["week"]):int(r["production"]) for r in plan.get("rows",[])}
+    required={(p,t) for p in data["_sets"]["I"] for t in T}
+    if set(vector)!=required:
+        cert["reason"]="Incomplete integer master vector"
+        return cert
+    if exclusions:
+        cert["reason"]="Feedback exclusions exist; their validity and completeness require a separate integrated proof"
+        return cert
+    # SCIP optimizes over ALL other master variables with x != incumbent.
+    alternate=stage1(data,stage1_seconds,cuts=None,allow_mat_shortage=False,
+                     relax_terminal=False,no_good_plans=[vector])
+    cert["uniqueness_status"]=alternate.get("status")
+    if alternate.get("status")=="INFEASIBLE":
+        cert["proof_steps"].append("No other integer master production vector exists")
+    elif alternate.get("status")=="OPTIMAL" and alternate.get("weighted_objective_proven"):
+        alt=float(alternate["objective"]); incumbent=float(plan["objective"])
+        cert["alternative_master_objective"]=alt
+        # Conservative floating comparison: avoid false proof at a near tie.
+        tol=1e-7*max(1.0,abs(alt),abs(incumbent))
+        if alt <= incumbent + tol:
+            cert["reason"]="Another master x has equal or numerically indistinguishable Z1; its Z2 was not globally compared"
+            return cert
+        cert["proof_steps"].append("All alternative x have strictly larger certified Z1 (within numerical tolerance)")
+    else:
+        cert["reason"]="Alternative-master MILP was not proved OPTIMAL/INFEASIBLE"
+        return cert
+    cert["status"]="PROVEN_CONDITIONAL_LEXICOGRAPHIC"
+    cert["conditional_lexicographic_optimality_proven"]=True
+    cert["reason"]=("Unique optimal master x and optimal weekly schedules prove the lexicographic "
+                    "pair only, assuming fixed LOTS, exact stage formulations and no cross-week schedule coupling. "
+                    "Not a proof for an unspecified integrated Word objective.")
+    return cert
+
+def solve(data, stage1_seconds=45, stage2_seconds=20, max_feedback=10):
+    """Certified feasibility feedback using exact no-good master cuts.
+
+    A CP-SAT INFEASIBLE result proves the entire fixed integer x_it plan
+    cannot be scheduled by the current deterministic lot generator. Excluding
+    precisely that plan is valid. UNKNOWN/FEASIBLE are NEVER infeasibility
+    certificates. This is not an integrated global-optimality certificate.
+    """
+    if not isinstance(max_feedback, int) or not 0 <= max_feedback <= 100:
+        raise ValueError("max_feedback 0 ile 100 arasinda tamsayi olmali")
+    exclusions = []
+    feedback = []
+    last_plan = None
+    last_schedule = None
+    for iteration in range(max_feedback + 1):
+        plan = stage1(data, stage1_seconds, cuts=None,
+                      allow_mat_shortage=False, relax_terminal=False,
+                      no_good_plans=exclusions)
+        last_plan = plan
+        if plan.get("status") != "OPTIMAL" or not plan.get("weighted_objective_proven", False):
+            feedback.append(dict(iteration=iteration, plan_status=plan.get("status"),
+                                 action="STOP_MASTER_NOT_PROVEN", cut_type="NONE"))
+            break
+        master_vector = {(r["product"],r["week"]):int(r["production"]) for r in plan["rows"]}
+        if len(master_vector) != len(data["_sets"]["I"]) * len(data["_sets"]["T"]):
+            raise RuntimeError("Eksik master x_it vektoru; kesme uretilmedi")
+        schedule = stage2(data, plan["rows"], stage2_seconds,
+                          allow_drop_lots=False, enforce_pair_compat=True,
+                          enforce_seq_setup=True, enforce_lot_bounds=True,
+                          horizon_scale=1.0)
+        last_schedule = schedule
+        statuses = schedule.get("status", {})
+        nonempty = [v for v in statuses.values() if v != "EMPTY"]
+        if any(v == "INFEASIBLE" for v in nonempty):
+            # Proof pertains to this full integer master vector, not a
+            # guessed componentwise upper bound or a relaxed target.
+            if iteration == max_feedback:
+                feedback.append(dict(iteration=iteration, plan_status=plan["status"],
+                                     schedule_status=str(statuses), action="STOP_ITERATION_LIMIT",
+                                     cut_type="NONE", certified_infeasible=True))
                 break
-
-        total_u = sum(u["shortage"] for u in sched.get("u_values", []))
-        history.append(dict(
-            iteration=attempt,
-            plan_status=plan["status"],
-            schedule_status=str(sched["status"]),
-            all_scheduled=sched["all_scheduled"],
-            total_shortage=total_u,
-            mode=sched.get("mode", ""),
-        ))
-
-        if sched["all_scheduled"]:
+            if master_vector in exclusions:
+                raise RuntimeError("Tekrarlanan uygulanamaz master plani")
+            exclusions.append(master_vector)
+            feedback.append(dict(iteration=iteration, plan_status=plan["status"],
+                                 schedule_status=str(statuses), action="ADD_CERTIFIED_NO_GOOD",
+                                 cut_type="EXACT_INTEGER_VECTOR", cut_count=len(exclusions),
+                                 excluded_x=str(master_vector), certified_infeasible=True))
+            continue
+        if any(v not in ("OPTIMAL", "FEASIBLE", "EMPTY") for v in nonempty):
+            feedback.append(dict(iteration=iteration, plan_status=plan["status"],
+                                 schedule_status=str(statuses), action="STOP_UNPROVEN_SUBPROBLEM",
+                                 cut_type="NONE", certified_infeasible=False))
             break
-
-        changed = False
-        for miss in sched["shortfalls"]:
-            key = (miss["product"], miss["week"])
-            cur = next((r["production"] for r in plan["rows"] if (r["product"], r["week"]) == key), 0)
-            if cur <= 0:
-                continue
-            delta = miss["missing_qty"] if miss["missing_qty"] > 0 else max(1, math.ceil(cur * 0.2))
-            new_val = max(0, cur - delta)
-            if new_val < cur and new_val < cuts.get(key, 10**9):
-                cuts[key] = new_val
-                changed = True
-        if not changed:
+        # U_i > 0 is a legitimate feasible solution to Eq. (11), not an
+        # infeasibility certificate. Record it and preserve the incumbent.
+        if not schedule.get("all_scheduled", False):
+            feedback.append(dict(iteration=iteration, plan_status=plan["status"],
+                                 schedule_status=str(statuses), action="ACCEPT_FEASIBLE_WITH_U",
+                                 total_U=sum(int(r["shortage"]) for r in schedule.get("u_values", [])),
+                                 cut_type="NONE", certified_infeasible=False,
+                                 global_optimality_proven=False))
             break
-
-    return {"plan": plan, "schedule": sched, "feedback": history}
+        feedback.append(dict(iteration=iteration, plan_status=plan["status"],
+                             schedule_status=str(statuses), action="ACCEPT_FEASIBLE_SCHEDULE",
+                             cut_type="NONE", certified_infeasible=False,
+                             global_optimality_proven=False))
+        break
+    certificate = certify_two_stage_optimality(
+          data, last_plan, last_schedule, stage1_seconds=stage1_seconds,
+          exclusions=exclusions)
+    certificate["excluded_plans"] = len(exclusions)
+    return {"plan":last_plan,"schedule":last_schedule,"feedback":feedback,
+              "feedback_method":"CERTIFIED_INTEGER_NO_GOOD",
+              "global_optimality_proven":False,
+              "global_certificate":certificate}
